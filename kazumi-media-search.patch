@@ -12,6 +12,189 @@ index 5e15ae7..917ad4b 100644
    BangumiItem({
      required this.id,
      required this.type,
+diff --git a/lib/modules/search/media_title.dart b/lib/modules/search/media_title.dart
+new file mode 100644
+index 0000000..e304289
+--- /dev/null
++++ b/lib/modules/search/media_title.dart
+@@ -0,0 +1,133 @@
++import 'dart:convert';
++
++import 'package:kazumi/modules/search/plugin_search_module.dart';
++
++enum MediaCategory {
++  anime('动漫'),
++  movie('电影'),
++  series('剧集'),
++  variety('综艺'),
++  unknown('未分类');
++
++  const MediaCategory(this.label);
++  final String label;
++
++  static MediaCategory fromSource(String value) {
++    final text = value.trim().toLowerCase();
++    if (RegExp(r'动漫|动画|anime|animation|cartoon').hasMatch(text)) return anime;
++    if (RegExp(r'综艺|真人秀|variety').hasMatch(text)) return variety;
++    if (RegExp(
++      r'电视|剧集|连续剧|国产剧|欧美剧|香港剧|韩国剧|日本剧|海外剧|^.{1,6}剧$|^series$|^tv$',
++    ).hasMatch(text)) {
++      return series;
++    }
++    if (RegExp(
++      r'电影|动作片|喜剧片|爱情片|科幻片|恐怖片|剧情片|战争片|纪录片|^movie$|^film$',
++    ).hasMatch(text)) {
++      return movie;
++    }
++    return unknown;
++  }
++}
++
++class MediaHit {
++  const MediaHit(this.source, this.item);
++
++  final String source;
++  final SearchItem item;
++
++  Map<String, Object> toJson() => {'source': source, 'item': item.toJson()};
++
++  factory MediaHit.fromJson(Map<String, dynamic> json) => MediaHit(
++    json['source'] as String,
++    SearchItem.fromJson(Map<String, dynamic>.from(json['item'] as Map)),
++  );
++}
++
++class MediaTitle {
++  const MediaTitle(this.id, this.hits);
++
++  final String id;
++  final List<MediaHit> hits;
++
++  SearchItem get item => hits.first.item;
++  String get name => item.name;
++  String get year => item.year.trim();
++  MediaCategory get category => MediaCategory.fromSource(item.category);
++  int get sourceCount => hits.map((hit) => hit.source).toSet().length;
++
++  Uri? get cover {
++    for (final hit in hits) {
++      final uri = Uri.tryParse(hit.item.cover);
++      if (uri != null &&
++          uri.host.isNotEmpty &&
++          (uri.scheme == 'http' || uri.scheme == 'https'))
++        return uri;
++    }
++    return null;
++  }
++
++  Map<String, Object> toJson() => {
++    'id': id,
++    'hits': hits.map((hit) => hit.toJson()).toList(),
++  };
++
++  factory MediaTitle.fromJson(Map<String, dynamic> json) => MediaTitle(
++    json['id'] as String,
++    (json['hits'] as List)
++        .map((hit) => MediaHit.fromJson(Map<String, dynamic>.from(hit as Map)))
++        .toList(),
++  );
++
++  static List<MediaTitle> group(Iterable<MediaHit> hits, String query) {
++    final groups = <String, List<MediaHit>>{};
++    final normalizedQuery = _normalize(query);
++    for (final hit in hits) {
++      final item = hit.item;
++      final category = MediaCategory.fromSource(item.category);
++      final title = _normalize(item.name);
++      final year = item.year.trim();
++      // Keep the season in both the original title and the optional metadata.
++      // With incomplete metadata, only the provider's own video ID is trusted.
++      final verified =
++          title.isNotEmpty &&
++          RegExp(r'^(18|19|20|21)\d{2}$').hasMatch(year) &&
++          category != MediaCategory.unknown;
++      final id = jsonEncode(
++        verified
++            ? ['title', title, year, category.name, _normalize(item.season)]
++            : ['source', hit.source, item.src],
++      );
++      groups.putIfAbsent(id, () => []).add(hit);
++    }
++    final titles = <MediaTitle>[];
++    for (final entry in groups.entries) {
++      final hits = entry.value;
++      final sources = hits.map((hit) => hit.source).toSet();
++      if (sources.length < hits.length && hits.length > 1) {
++        // A single catalog has multiple editions with identical metadata.
++        // There is no reliable way to pair them with the other catalogs.
++        for (final hit in hits) {
++          titles.add(
++            MediaTitle(jsonEncode(['source', hit.source, hit.item.src]), [hit]),
++          );
++        }
++      } else {
++        titles.add(MediaTitle(entry.key, hits));
++      }
++    }
++    return titles..sort((a, b) {
++      final aExact = _normalize(a.name) == normalizedQuery;
++      final bExact = _normalize(b.name) == normalizedQuery;
++      if (aExact != bExact) return aExact ? -1 : 1;
++      final count = b.sourceCount.compareTo(a.sourceCount);
++      if (count != 0) return count;
++      return a.id.compareTo(b.id);
++    });
++  }
++
++  static String _normalize(String value) => value.toLowerCase().replaceAll(
++    RegExp(r'[^\p{L}\p{N}]', unicode: true),
++    '',
++  );
++}
+diff --git a/lib/modules/search/plugin_search_module.dart b/lib/modules/search/plugin_search_module.dart
+index d873934..7c89595 100644
+--- a/lib/modules/search/plugin_search_module.dart
++++ b/lib/modules/search/plugin_search_module.dart
+@@ -4,15 +4,38 @@ enum PluginSearchStatus { pending, success, error, noResult, captcha }
+ class SearchItem {
+   String name;
+   String src;
++  final String year;
++  final String category;
++  final String season;
++  final String cover;
+ 
+   SearchItem({
+     required this.name,
+     required this.src,
++    this.year = '',
++    this.category = '',
++    this.season = '',
++    this.cover = '',
+   });
+ 
+   factory SearchItem.fromJson(Map<String, dynamic> json) {
+-    return SearchItem(name: json['name'], src: json['src']);
++    return SearchItem(
++      name: json['name'] as String,
++      src: json['src'] as String,
++      year: json['year']?.toString() ?? '',
++      category: json['category']?.toString() ?? '',
++      season: json['season']?.toString() ?? '',
++      cover: json['cover']?.toString() ?? '',
++    );
+   }
++  Map<String, String> toJson() => {
++        'name': name,
++        'src': src,
++        'year': year,
++        'category': category,
++        'season': season,
++        'cover': cover,
++      };
+ }
+ 
+ class PluginSearchResponse {
 diff --git a/lib/pages/history/history_page.dart b/lib/pages/history/history_page.dart
 index 707fab0..491ef6e 100644
 --- a/lib/pages/history/history_page.dart
@@ -97,24 +280,550 @@ index 2d873b2..79b70f0 100644
            KazumiMenuItem(
              destructive: true,
              onPressed: onDelete,
+diff --git a/lib/pages/player/playback_markers_dialog.dart b/lib/pages/player/playback_markers_dialog.dart
+new file mode 100644
+index 0000000..0784046
+--- /dev/null
++++ b/lib/pages/player/playback_markers_dialog.dart
+@@ -0,0 +1,176 @@
++import 'package:flutter/material.dart';
++import 'package:flutter/services.dart';
++import 'package:kazumi/services/player/playback_markers.dart';
++
++typedef PlaybackMarkerEdit = ({String key, PlaybackMarkers? value});
++
++class PlaybackMarkersDialog extends StatefulWidget {
++  const PlaybackMarkersDialog({
++    super.key,
++    required this.markerKey,
++    required this.marks,
++    required this.position,
++    required this.duration,
++  });
++
++  final PlaybackMarkerKey markerKey;
++  final Map<String, PlaybackMarkers> marks;
++  final Duration position;
++  final Duration duration;
++
++  @override
++  State<PlaybackMarkersDialog> createState() => _PlaybackMarkersDialogState();
++}
++
++class _PlaybackMarkersDialogState extends State<PlaybackMarkersDialog> {
++  final _intro = TextEditingController();
++  final _outro = TextEditingController();
++  var _scope = PlaybackMarkerScope.title;
++  var _automatic = true;
++  var _next = true;
++  String? _error;
++
++  String get _key => widget.markerKey.forScope(_scope);
++
++  @override
++  void initState() {
++    super.initState();
++    // Edit the currently effective override when opening the dialog.
++    for (final scope in PlaybackMarkerScope.values.reversed) {
++      if (widget.marks.containsKey(widget.markerKey.forScope(scope))) {
++        _scope = scope;
++        break;
++      }
++    }
++    _read();
++  }
++
++  @override
++  void dispose() {
++    _intro.dispose();
++    _outro.dispose();
++    super.dispose();
++  }
++
++  void _read() {
++    final inherited = PlaybackMarkerScope.values
++        .take(_scope.index)
++        .toList()
++        .reversed
++        .map((scope) => widget.marks[widget.markerKey.forScope(scope)])
++        .whereType<PlaybackMarkers>()
++        .firstOrNull;
++    final value = widget.marks[_key] ?? inherited ?? const PlaybackMarkers();
++    _intro.text = value.intro == 0 ? '' : value.intro.toString();
++    _outro.text = value.outro == 0 ? '' : value.outro.toString();
++    _automatic = value.automatic;
++    _next = value.nextEpisode;
++    _error = null;
++  }
++
++  void _save() {
++    final intro = int.tryParse(_intro.text) ?? 0;
++    final outro = int.tryParse(_outro.text) ?? 0;
++    final duration = widget.duration.inSeconds;
++    if (intro > 86400 ||
++        outro > 86400 ||
++        (duration > 0 &&
++            (intro + outro >= duration || outro > duration ~/ 4))) {
++      setState(() => _error = '请检查时间，片头和片尾不能重叠，片尾最多占本集四分之一');
++      return;
++    }
++    Navigator.pop(context, (
++      key: _key,
++      value: PlaybackMarkers(
++        intro: intro,
++        outro: outro,
++        automatic: _automatic,
++        nextEpisode: _next,
++      ),
++    ));
++  }
++
++  Widget _seconds(
++    TextEditingController controller,
++    String title,
++    int current,
++  ) => TextField(
++    controller: controller,
++    keyboardType: TextInputType.number,
++    inputFormatters: [
++      FilteringTextInputFormatter.digitsOnly,
++      LengthLimitingTextInputFormatter(5),
++    ],
++    decoration: InputDecoration(
++      labelText: title,
++      suffixIcon: current > 0
++          ? TextButton(
++              onPressed: () => controller.text = current.toString(),
++              child: const Text('用当前进度'),
++            )
++          : null,
++    ),
++  );
++
++  @override
++  Widget build(BuildContext context) => AlertDialog(
++    title: const Text('跳过片头片尾'),
++    content: SingleChildScrollView(
++      child: SizedBox(
++        width: 400,
++        child: Column(
++          mainAxisSize: MainAxisSize.min,
++          children: [
++            DropdownButton<PlaybackMarkerScope>(
++              isExpanded: true,
++              value: _scope,
++              items: [
++                for (final scope in PlaybackMarkerScope.values)
++                  DropdownMenuItem(value: scope, child: Text(scope.label)),
++              ],
++              onChanged: (scope) => setState(() {
++                _scope = scope!;
++                _read();
++              }),
++            ),
++            _seconds(_intro, '片头结束秒数', widget.position.inSeconds),
++            _seconds(
++              _outro,
++              '片尾剩余秒数',
++              (widget.duration - widget.position).inSeconds,
++            ),
++            SwitchListTile(
++              contentPadding: EdgeInsets.zero,
++              title: const Text('自动跳过'),
++              value: _automatic,
++              onChanged: (value) => setState(() => _automatic = value),
++            ),
++            SwitchListTile(
++              contentPadding: EdgeInsets.zero,
++              title: const Text('跳过片尾时播放下一集'),
++              value: _next,
++              onChanged: (value) => setState(() => _next = value),
++            ),
++            if (_error case final String error)
++              Text(
++                error,
++                style: TextStyle(color: Theme.of(context).colorScheme.error),
++              ),
++          ],
++        ),
++      ),
++    ),
++    actions: [
++      if (widget.marks.containsKey(_key))
++        TextButton(
++          onPressed: () => Navigator.pop(context, (key: _key, value: null)),
++          child: const Text('清除标记'),
++        ),
++      TextButton(
++        onPressed: () => Navigator.pop(context),
++        child: const Text('取消'),
++      ),
++      FilledButton(onPressed: _save, child: const Text('保存')),
++    ],
++  );
++}
+diff --git a/lib/pages/player/player_item.dart b/lib/pages/player/player_item.dart
+index 1acb1ce..1f50872 100644
+--- a/lib/pages/player/player_item.dart
++++ b/lib/pages/player/player_item.dart
+@@ -1,5 +1,8 @@
+ import 'dart:async';
+ import 'dart:io';
++import 'package:kazumi/pages/player/playback_markers_dialog.dart';
++import 'package:kazumi/services/player/playback_markers.dart';
++import 'package:kazumi/services/player/source_ad_filter.dart';
+ import 'package:kazumi/pages/player/player_item_panel.dart';
+ import 'package:kazumi/pages/player/player_keyboard_shortcuts.dart';
+ import 'package:kazumi/pages/player/controller/player_super_resolution.dart';
+@@ -80,6 +83,13 @@ class _PlayerItemState extends State<PlayerItem>
+   final HistoryController historyController = inject<HistoryController>();
+   final MyController myController = inject<MyController>();
+   AudioController get _audioController => playerController.audioController;
++  late var _playbackMarks = PlaybackMarkerStore.load();
++  final _manualSkip = ValueNotifier<PlaybackMarkerTarget?>(null);
++  final _usedSegments = <PlaybackMarkerSegment>{};
++  VideoEpisodeSelection? _markerSelection;
++  bool _editingMarks = false;
++  bool _applyingMarker = false;
++
+   late final Map<String, PlayerShortcutAction> keyboardActions;
+   late final Map<String, PlayerLongPressShortcutActions>
+       keyboardLongPressActions;
+@@ -1111,9 +1121,177 @@ class _PlayerItemState extends State<PlayerItem>
+     }
+   }
+ 
++  PlaybackMarkerKey _markerKey(VideoEpisodeSelection selection) {
++    final controller = videoPageController;
++    final road = controller.roadList[selection.road];
++    return PlaybackMarkerKey(
++      subjectId: controller.bangumiItem.id,
++      source: controller.isOfflineMode ? controller.offlinePluginName : controller.currentPlugin.name,
++      road: '${selection.road}:${road.name}',
++      episode: selection.episode,
++    );
++  }
++
++  Future<void> _editPlaybackMarkers() async {
++    final selection = videoPageController.playingEpisode;
++    if (selection == null || _editingMarks) return;
++    final hold = acquirePlayerPanelHold();
++    _editingMarks = true;
++    try {
++      final result = await showDialog<PlaybackMarkerEdit>(
++        context: context,
++        builder: (context) => PlaybackMarkersDialog(
++          markerKey: _markerKey(selection),
++          marks: _playbackMarks,
++          position: playerController.playback.playerPosition,
++          duration: playerController.playback.playerDuration,
++        ),
++      );
++      if (!mounted || result == null) return;
++      await PlaybackMarkerStore.save(result.key, result.value);
++      if (!mounted) return;
++      _playbackMarks = PlaybackMarkerStore.load();
++      _usedSegments.clear();
++      KazumiDialog.showToast(message: '跳过标记已保存');
++    } catch (error) {
++      KazumiLogger().w('Failed to save playback markers', error: error);
++      KazumiDialog.showToast(message: '无法保存跳过标记');
++    } finally {
++      _editingMarks = false;
++      hold.release();
++    }
++  }
++
++  void _updatePlaybackMarkers() {
++    final selection = videoPageController.playingEpisode;
++    if (_markerSelection != selection) {
++      _markerSelection = selection;
++      _usedSegments.clear();
++    }
++    final playback = playerController.playback;
++    if (selection == null || videoPageController.loading || _editingMarks ||
++        _applyingMarker || playback.completed ||
++        playerController.seeking.hasActiveInteractiveSeek) {
++      _manualSkip.value = null;
++      return;
++    }
++    final marks = _playbackMarks.isEmpty ? null : _markerKey(selection).resolve(_playbackMarks);
++    final target = marks?.targetAt(playback.playerPosition, playback.playerDuration);
++    if (marks != null && target != null && marks.automatic &&
++        !_usedSegments.contains(target.segment) && playback.playerPlaying) {
++      _manualSkip.value = null;
++      unawaited(_applyPlaybackMarker(selection, marks, target));
++    } else {
++      final atSkippedEnd = target?.segment == PlaybackMarkerSegment.outro &&
++          _usedSegments.contains(PlaybackMarkerSegment.outro) &&
++          playback.playerDuration - playback.playerPosition <=
++              const Duration(milliseconds: 300);
++      _manualSkip.value = atSkippedEnd ? null : target;
++    }
++  }
++
++  void _skipMarkedSegment() {
++    final selection = videoPageController.playingEpisode;
++    if (selection == null || videoPageController.loading) return;
++    final marks = _markerKey(selection).resolve(_playbackMarks);
++    final playback = playerController.playback;
++    final target = marks?.targetAt(playback.playerPosition, playback.playerDuration);
++    if (marks != null && target != null) {
++      unawaited(_applyPlaybackMarker(selection, marks, target));
++    }
++  }
++
++  Future<void> _applyPlaybackMarker(
++    VideoEpisodeSelection selection,
++    PlaybackMarkers marks,
++    PlaybackMarkerTarget target,
++  ) async {
++    if (_applyingMarker) return;
++    _applyingMarker = true;
++    _usedSegments.add(target.segment);
++    _manualSkip.value = null;
++    try {
++      if (target.segment == PlaybackMarkerSegment.outro) {
++        final identity = videoPageController.currentHistoryIdentity;
++        if (identity != null && identity.canRecord) {
++          await historyController.updateHistory(identity, target.end, duration: target.end);
++        }
++        if (!mounted || videoPageController.playingEpisode != selection ||
++            videoPageController.loading) return;
++
++        final hasNext = selection.episode <
++            videoPageController.roadList[selection.road].data.length;
++        if (hasNext && autoPlayNext && marks.nextEpisode) {
++          await widget.changeEpisode(selection.episode + 1, currentRoad: selection.road);
++          return;
++        }
++        // Keep the last frame available and avoid triggering global autoplay.
++        await playerController.pause();
++        if (!mounted || videoPageController.playingEpisode != selection ||
++            videoPageController.loading) return;
++        await playerController.seek(target.end - const Duration(milliseconds: 250));
++        return;
++      }
++      await playerController.seek(target.end);
++    } catch (error) {
++      KazumiLogger().w('Unable to skip marked segment', error: error);
++      if (mounted) KazumiDialog.showToast(message: '暂时无法跳过这一段');
++    } finally {
++      _applyingMarker = false;
++    }
++  }
++
++  Future<void> _editSourceAdFilter() async {
++    final controller = videoPageController;
++    final selection = controller.playingEpisode;
++    if (selection == null || controller.isOfflineMode || controller.loading) return;
++    final source = controller.currentPlugin;
++    final current = SourceAdFilter.mode(source.name);
++    final hold = acquirePlayerPanelHold();
++    try {
++      final result = await showDialog<SourceAdFilterMode>(
++        context: context,
++        builder: (context) => SimpleDialog(
++          title: Text('${source.name}的广告过滤'),
++          children: [
++            for (final mode in SourceAdFilterMode.values)
++              SimpleDialogOption(
++                onPressed: () => Navigator.pop(context, mode),
++                child: ListTile(
++                  contentPadding: EdgeInsets.zero,
++                  leading: Icon(mode == current
++                      ? Icons.radio_button_checked : Icons.radio_button_unchecked),
++                  title: Text(mode.label),
++                ),
++              ),
++          ],
++        ),
++      );
++      if (result == null || result == current) return;
++      final before = SourceAdFilter.enabled(source.name, ruleDefault: source.adBlocker);
++      await SourceAdFilter.setMode(source.name, result);
++      final after = SourceAdFilter.enabled(source.name, ruleDefault: source.adBlocker);
++      if (!mounted || before == after || controller.playingEpisode != selection ||
++          controller.loading) return;
++      final playback = playerController.playback;
++      final wasPlaying = playback.playerPlaying;
++      await widget.changeEpisode(selection.episode, currentRoad: selection.road,
++          offset: playback.playerPosition.inSeconds);
++      if (mounted && !wasPlaying && controller.playingEpisode == selection) {
++        await playerController.pause();
++      }
++    } catch (error) {
++      KazumiLogger().w('Unable to update source advertising preference', error: error);
++      KazumiDialog.showToast(message: '无法更新当前来源的广告过滤');
++    } finally {
++      hold.release();
++    }
++  }
++
+   Timer getPlayerTimer() {
+     return Timer.periodic(const Duration(seconds: 1), (timer) {
+       playerController.syncPlaybackState();
++      _updatePlaybackMarkers();
+       unawaited(_updateAndroidPIPActions());
+       _syncAudioServiceState();
+       if (!playerController.panel.volumeSeeking) {
+@@ -1131,6 +1309,7 @@ class _PlayerItemState extends State<PlayerItem>
+       final historyIdentity = videoPageController.currentHistoryIdentity;
+       if (playerController.playback.playerPlaying &&
+           !videoPageController.loading &&
++          !_applyingMarker &&
+           historyIdentity != null &&
+           historyIdentity.canRecord) {
+         historyController.updateHistory(
+@@ -1142,7 +1321,7 @@ class _PlayerItemState extends State<PlayerItem>
+       final playingSelection = videoPageController.playbackEpisode;
+       final playingRoadData =
+           videoPageController.roadList[playingSelection.road];
+-      if (playerController.playback.completed && !videoPageController.loading) {
++      if (playerController.playback.completed && !videoPageController.loading && !_applyingMarker) {
+         if (playerController.playback.resumedNearEnd) {
+           // Replay stale near-end resumes instead of advancing to the next episode.
+           unawaited(playerController.playback.restartFromBeginning());
+@@ -1297,6 +1476,7 @@ class _PlayerItemState extends State<PlayerItem>
+ 
+   @override
+   void dispose() {
++    _manualSkip.dispose();
+     // The route-scoped PlayerController owns playback disposal.
+     _fullscreenListener();
+     _playerSizeListener();
+@@ -1496,6 +1676,8 @@ class _PlayerItemState extends State<PlayerItem>
+                             handleScreenShot: handleScreenshot,
+                             showScreenshotCandidates: showScreenshotCandidates,
+                             skipOP: skipOP,
++                            editPlaybackMarkers: _editPlaybackMarkers,
++                            editSourceAdFilter: _editSourceAdFilter,
+                           ),
+                     Positioned.fill(
+                       left: 16,
+@@ -1588,6 +1770,22 @@ class _PlayerItemState extends State<PlayerItem>
+                               },
+                             ),
+                     ),
++                    Positioned(
++                      right: 18,
++                      bottom: 82,
++                      child: ValueListenableBuilder<PlaybackMarkerTarget?>(
++                        valueListenable: _manualSkip,
++                        builder: (context, target, _) {
++                          if (target == null || videoPageController.isPip) {
++                            return const SizedBox.shrink();
++                          }
++                          return FilledButton.tonal(
++                            onPressed: _skipMarkedSegment,
++                            child: Text('跳过${target.segment.label}'),
++                          );
++                        },
++                      ),
++                    ),
+                   ]),
+                 ),
+               ),
+diff --git a/lib/pages/player/player_item_panel.dart b/lib/pages/player/player_item_panel.dart
+index c6bf5ce..fbe2f81 100644
+--- a/lib/pages/player/player_item_panel.dart
++++ b/lib/pages/player/player_item_panel.dart
+@@ -20,6 +20,7 @@ import 'package:kazumi/bean/dialog/dialog_helper.dart';
+ import 'package:kazumi/pages/player/player_controller.dart';
+ import 'package:flutter/services.dart';
+ import 'package:kazumi/services/player/remote.dart';
++import 'package:kazumi/services/player/source_ad_filter.dart';
+ import 'package:kazumi/bean/appbar/drag_to_move_bar.dart' as dtb;
+ import 'package:kazumi/pages/settings/danmaku/danmaku_settings_sheet.dart';
+ import 'package:kazumi/utils/constants.dart';
+@@ -54,6 +55,8 @@ class PlayerItemPanel extends StatefulWidget {
+     required this.onMenuVisibilityChanged,
+     required this.handleDanmaku,
+     required this.skipOP,
++    required this.editPlaybackMarkers,
++    required this.editSourceAdFilter,
+     required this.showVideoInfo,
+     required this.showSyncPlayPanel,
+     required this.pauseForTimedShutdown,
+@@ -81,6 +84,8 @@ class PlayerItemPanel extends StatefulWidget {
+   final VoidCallback handleDanmaku;
+   final VoidCallback onNextEpisode;
+   final VoidCallback skipOP;
++  final VoidCallback editPlaybackMarkers;
++  final VoidCallback editSourceAdFilter;
+   final VoidCallback showVideoInfo;
+   final VoidCallback showSyncPlayPanel;
+   final VoidCallback pauseForTimedShutdown;
+@@ -906,6 +911,18 @@ class _PlayerItemPanelState extends State<PlayerItemPanel> {
+                     label: '弹幕切换',
+                   ),
+                   if (compact) _danmakuSettingsMenuItem,
++                  KazumiMenuItem(
++                    onPressed: widget.editPlaybackMarkers,
++                    label: '跳过片头片尾',
++                  ),
++                  if (!videoPageController.isOfflineMode)
++                    KazumiMenuItem(
++                      onPressed: widget.editSourceAdFilter,
++                      label: SourceAdFilter.enabled(
++                        videoPageController.currentPlugin.name,
++                        ruleDefault: videoPageController.currentPlugin.adBlocker,
++                      ) ? '当前来源广告过滤：开启' : '当前来源广告过滤：关闭',
++                    ),
+                   KazumiMenuItem(
+                     onPressed: widget.showVideoInfo,
+                     label: '视频详情',
+diff --git a/lib/pages/popular/popular_page.dart b/lib/pages/popular/popular_page.dart
+index bc2bdf1..0a688cf 100644
+--- a/lib/pages/popular/popular_page.dart
++++ b/lib/pages/popular/popular_page.dart
+@@ -5,6 +5,7 @@ import 'package:kazumi/bean/widget/bangumi_mirror_error_widget.dart';
+ import 'package:kazumi/bean/widget/kazumi_menu.dart';
+ import 'package:kazumi/modules/bangumi/bangumi_item.dart';
+ import 'package:kazumi/pages/popular/popular_controller.dart';
++import 'package:kazumi/pages/search/media_watchlist_page.dart';
+ import 'package:kazumi/bean/card/bangumi_card.dart';
+ import 'package:kazumi/utils/constants.dart';
+ import 'package:flutter_mobx/flutter_mobx.dart';
+@@ -71,6 +72,7 @@ class _PopularPageState extends State<PopularPage> {
+         controller: scrollController,
+         slivers: [
+           buildSliverAppBar(),
++          const SliverToBoxAdapter(child: MediaContinueWatching()),
+           SliverToBoxAdapter(
+             child: Observer(
+               builder: (_) => AnimatedOpacity(
+@@ -244,6 +246,11 @@ class _PopularPageState extends State<PopularPage> {
+           onPressed: () => context.pushNamed('/search/'),
+           icon: const Icon(Icons.search),
+         ),
++      IconButton(
++        tooltip: '我的片单',
++        onPressed: () => context.pushNamed('/search/watchlist'),
++        icon: const Icon(Icons.bookmark_border_rounded),
++      ),
+       IconButton(
+         tooltip: '历史记录',
+         onPressed: () => context.pushNamed('/settings/history/'),
 diff --git a/lib/pages/search/media_search_page.dart b/lib/pages/search/media_search_page.dart
 new file mode 100644
-index 0000000..3e8c082
+index 0000000..345620b
 --- /dev/null
 +++ b/lib/pages/search/media_search_page.dart
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,464 @@
 +import 'dart:async';
 +
 +import 'package:flutter/material.dart';
 +import 'package:flutter_modular/flutter_modular.dart';
 +import 'package:kazumi/bean/appbar/sys_app_bar.dart';
 +import 'package:kazumi/bean/dialog/dialog_helper.dart';
-+import 'package:kazumi/bean/widget/loading_indicator.dart';
++import 'package:kazumi/modules/search/media_title.dart';
 +import 'package:kazumi/modules/search/plugin_search_module.dart';
 +import 'package:kazumi/pages/video/video_playback_args.dart';
 +import 'package:kazumi/plugins/plugins.dart';
 +import 'package:kazumi/plugins/plugins_controller.dart';
 +import 'package:kazumi/services/logging/logger.dart';
++import 'package:kazumi/services/media/media_library.dart';
 +import 'package:kazumi/services/plugin/rule_engine_models.dart';
 +import 'package:kazumi/utils/device.dart';
 +
@@ -132,71 +841,141 @@ index 0000000..3e8c082
 +  State<MediaSearchPage> createState() => _MediaSearchPageState();
 +}
 +
-+class _MediaSearchPageState extends State<MediaSearchPage>
-+    with KazumiDialogOwner {
++class _MediaSearchPageState extends State<MediaSearchPage> {
 +  late final _input = TextEditingController(text: widget.initialQuery);
-+  RuleCancelToken? _search;
-+  final _sources =
-+      <Plugin, ({PluginSearchStatus status, List<SearchItem> items})>{};
-+  bool _submitted = false;
++  late String _query = widget.initialQuery.trim();
++  int _revision = 0;
 +
-+  @override
-+  void initState() {
-+    super.initState();
-+    if (widget.initialQuery.trim().isNotEmpty) {
-+      WidgetsBinding.instance.addPostFrameCallback((_) {
-+        if (mounted) _submit(_input.text);
-+      });
-+    }
++  void _submit(String text) {
++    FocusScope.of(context).unfocus();
++    setState(() {
++      _query = text.trim();
++      _revision++;
++    });
 +  }
 +
 +  @override
 +  void dispose() {
-+    _search?.cancel();
 +    _input.dispose();
 +    super.dispose();
 +  }
 +
-+  void _submit(String value) {
-+    final keyword = value.trim();
-+    if (keyword.isEmpty) return;
++  @override
++  Widget build(BuildContext context) => Scaffold(
++    appBar: const SysAppBar(title: Text('影视搜索')),
++    body: ListView(
++      padding: const EdgeInsets.all(16),
++      children: [
++        SearchBar(
++          controller: _input,
++          hintText: '搜索电视剧、电影或综艺',
++          textInputAction: TextInputAction.search,
++          onSubmitted: _submit,
++          leading: IconButton(
++            tooltip: '搜索',
++            onPressed: () => _submit(_input.text),
++            icon: const Icon(Icons.search_rounded),
++          ),
++        ),
++        if (_query.isNotEmpty)
++          MediaSearchResults(
++            pluginsController: widget.pluginsController,
++            query: _query,
++            revision: _revision,
++          ),
++      ],
++    ),
++  );
++}
 +
-+    FocusScope.of(context).unfocus();
-+    _search?.cancel();
-+    final token = _search = RuleCancelToken();
-+    final plugins = widget.pluginsController.pluginList
-+        .where((plugin) => plugin.usesApiSearch)
-+        .toList();
-+    setState(() {
-+      _submitted = true;
-+      _sources.clear();
-+      for (final plugin in plugins) {
-+        _sources[plugin] = (
-+          status: PluginSearchStatus.pending,
-+          items: const [],
-+        );
-+      }
-+    });
-+    for (final plugin in plugins) {
-+      unawaited(_querySource(plugin, keyword, token));
++typedef _SourceResult = ({PluginSearchStatus status, List<SearchItem> items});
++
++class MediaSearchResults extends StatefulWidget {
++  const MediaSearchResults({
++    super.key,
++    required this.pluginsController,
++    required this.query,
++    required this.revision,
++    this.category,
++  });
++
++  final PluginsController pluginsController;
++  final String query;
++  final int revision;
++  final MediaCategory? category;
++
++  @override
++  State<MediaSearchResults> createState() => _MediaSearchResultsState();
++}
++
++class _MediaSearchResultsState extends State<MediaSearchResults> {
++  final _sources = <Plugin, _SourceResult>{};
++  static const _pending = (
++    status: PluginSearchStatus.pending,
++    items: <SearchItem>[],
++  );
++  RuleCancelToken? _request;
++  Set<String>? _selectedNames;
++  int _limit = 12;
++
++  int get _pageSize => widget.category == null ? 12 : 24;
++
++  List<Plugin> get _available => widget.pluginsController.pluginList
++      .where((plugin) => plugin.usesApiSearch)
++      .toList();
++
++  @override
++  void initState() {
++    super.initState();
++    _search();
++  }
++
++  @override
++  void didUpdateWidget(covariant MediaSearchResults oldWidget) {
++    super.didUpdateWidget(oldWidget);
++    if (widget.query != oldWidget.query ||
++        widget.revision != oldWidget.revision) {
++      _search();
++    }
++    if (widget.category != oldWidget.category) _limit = _pageSize;
++  }
++
++  @override
++  void dispose() {
++    _request?.cancel();
++    super.dispose();
++  }
++
++  void _search() {
++    _request?.cancel();
++    final token = _request = RuleCancelToken();
++    _limit = _pageSize;
++    _sources.clear();
++    if (widget.query.isEmpty) return;
++    for (final source in _available) {
++      if (_selectedNames?.contains(source.name) != false)
++        _sources[source] = _pending;
++    }
++    for (final source in _sources.keys.toList()) {
++      unawaited(_query(source, widget.query, token));
 +    }
 +  }
 +
-+  Future<void> _querySource(
-+    Plugin plugin,
++  Future<void> _query(
++    Plugin source,
 +    String keyword,
 +    RuleCancelToken token,
 +  ) async {
 +    var status = PluginSearchStatus.success;
 +    var items = <SearchItem>[];
 +    try {
-+      final response = await plugin.queryBangumi(
++      final result = await source.queryBangumi(
 +        keyword,
 +        shouldRethrow: true,
 +        cancelToken: token,
 +      );
 +      final seen = <String>{};
-+      items = response.data.where((item) => seen.add(item.src)).toList();
++      items = result.data.where((item) => seen.add(item.src)).toList();
 +      if (items.isEmpty) status = PluginSearchStatus.noResult;
 +    } on NoResultException {
 +      status = PluginSearchStatus.noResult;
@@ -205,21 +984,224 @@ index 0000000..3e8c082
 +    } catch (error) {
 +      if (token.isCancelled) return;
 +      status = PluginSearchStatus.error;
-+      KazumiLogger().w('Media search failed for ${plugin.name}', error: error);
++      KazumiLogger().w('Media search failed for ${source.name}', error: error);
 +    }
 +    if (!mounted || token.isCancelled) return;
-+    setState(() => _sources[plugin] = (status: status, items: items));
++    setState(() => _sources[source] = (status: status, items: items));
 +  }
 +
-+  Future<void> _openResult(Plugin plugin, SearchItem item) async {
++  void _retry(Plugin source) {
++    final token = _request;
++    if (token == null || _sources[source]?.status != PluginSearchStatus.error) {
++      return;
++    }
++    setState(() => _sources[source] = _pending);
++    unawaited(_query(source, widget.query, token));
++  }
++
++  Future<void> _pickSources() async {
++    final sources = _available;
++    if (sources.isEmpty) {
++      await context.pushNamed('/settings/plugin/');
++      if (mounted) setState(_search);
++      return;
++    }
++    final picked =
++        _selectedNames?.toSet() ?? sources.map((p) => p.name).toSet();
++    final result = await showDialog<Set<String>>(
++      context: context,
++      builder: (context) => StatefulBuilder(
++        builder: (context, update) => AlertDialog(
++          title: const Text('本次搜索的片源'),
++          content: SizedBox(
++            width: 380,
++            child: SingleChildScrollView(
++              child: Column(
++                mainAxisSize: MainAxisSize.min,
++                children: [
++                  for (final source in sources)
++                    CheckboxListTile(
++                      title: Text(source.name),
++                      value: picked.contains(source.name),
++                      onChanged: (checked) => update(() {
++                        if (checked == true) {
++                          picked.add(source.name);
++                        } else {
++                          picked.remove(source.name);
++                        }
++                      }),
++                    ),
++                ],
++              ),
++            ),
++          ),
++          actions: [
++            TextButton(
++              onPressed: () =>
++                  update(() => picked.addAll(sources.map((p) => p.name))),
++              child: const Text('全选'),
++            ),
++            TextButton(
++              onPressed: () => Navigator.pop(context, picked),
++              child: const Text('搜索所选'),
++            ),
++          ],
++        ),
++      ),
++    );
++    if (!mounted || result == null) return;
++    setState(() {
++      _selectedNames = result.length == sources.length ? null : result;
++      _search();
++    });
++  }
++
++  String _status(_SourceResult result) => switch (result.status) {
++    PluginSearchStatus.pending => '正在搜索',
++    PluginSearchStatus.success => '${result.items.length} 个结果',
++    PluginSearchStatus.noResult => '无匹配结果',
++    PluginSearchStatus.error => '搜索失败',
++    PluginSearchStatus.captcha => '来源要求验证',
++  };
++
++  @override
++  Widget build(BuildContext context) {
++    final titles =
++        MediaTitle.group([
++              for (final entry in _sources.entries)
++                for (final item in entry.value.items)
++                  MediaHit(entry.key.name, item),
++            ], widget.query)
++            .where(
++              (title) =>
++                  widget.category == null || title.category == widget.category,
++            )
++            .toList();
++    final pending = _sources.values
++        .where((result) => result.status == PluginSearchStatus.pending)
++        .length;
++
++    return Column(
++      crossAxisAlignment: CrossAxisAlignment.stretch,
++      children: [
++        Row(
++          children: [
++            Expanded(
++              child: Text(
++                '影视来源',
++                style: Theme.of(context).textTheme.titleMedium,
++              ),
++            ),
++            TextButton.icon(
++              onPressed: _pickSources,
++              icon: const Icon(Icons.tune_rounded),
++              label: Text(_available.isEmpty ? '规则管理' : '选择来源'),
++            ),
++          ],
++        ),
++        if (_sources.isEmpty)
++          Text(_available.isEmpty ? '导入点播规则后即可搜索影视' : '请选择要搜索的来源')
++        else ...[
++          if (pending > 0) const LinearProgressIndicator(),
++          ExpansionTile(
++            tilePadding: EdgeInsets.zero,
++            title: Text(
++              '${_sources.length - pending}/${_sources.length} 个来源已完成',
++            ),
++            children: [
++              for (final entry in _sources.entries)
++                ListTile(
++                  title: Text(entry.key.name),
++                  subtitle: Text(_status(entry.value)),
++                  trailing: entry.value.status == PluginSearchStatus.error
++                      ? TextButton(
++                          onPressed: () => _retry(entry.key),
++                          child: const Text('重试'),
++                        )
++                      : null,
++                ),
++            ],
++          ),
++          if (titles.isEmpty && pending == 0)
++            const Padding(
++              padding: EdgeInsets.symmetric(vertical: 14),
++              child: Text('没有找到符合当前分类的影视'),
++            ),
++          for (final title in titles.take(_limit))
++            MediaTitleTile(
++              key: ValueKey(title.id),
++              title: title,
++              pluginsController: widget.pluginsController,
++            ),
++          if (titles.length > _limit)
++            TextButton(
++              onPressed: () => setState(() => _limit += _pageSize),
++              child: const Text('更多影视结果'),
++            ),
++        ],
++        const SizedBox(height: 12),
++      ],
++    );
++  }
++}
++
++class MediaTitleTile extends StatefulWidget {
++  const MediaTitleTile({
++    super.key,
++    required this.title,
++    required this.pluginsController,
++  });
++
++  final MediaTitle title;
++  final PluginsController pluginsController;
++
++  @override
++  State<MediaTitleTile> createState() => _MediaTitleTileState();
++}
++
++class _MediaTitleTileState extends State<MediaTitleTile>
++    with KazumiDialogOwner {
++  Future<void> _play() async {
 +    if (dialogs.isRunning) return;
++    final installed = {
++      for (final plugin in widget.pluginsController.pluginList)
++        plugin.name: plugin,
++    };
++    final choices = widget.title.hits
++        .where((hit) => installed.containsKey(hit.source))
++        .toList();
++    if (choices.isEmpty) {
++      KazumiDialog.showToast(message: '请导入这部作品的播放规则');
++      return;
++    }
++    final hit = choices.length == 1
++        ? choices.first
++        : await showModalBottomSheet<MediaHit>(
++            context: context,
++            builder: (context) => SafeArea(
++              child: ListView(
++                shrinkWrap: true,
++                children: [
++                  for (final choice in choices)
++                    ListTile(
++                      title: Text(choice.source),
++                      subtitle: Text(choice.item.name),
++                      onTap: () => Navigator.pop(context, choice),
++                    ),
++                ],
++              ),
++            ),
++          );
++    if (!mounted || hit == null) return;
++    final plugin = installed[hit.source]!;
 +    await dialogs.run((task) async {
 +      final token = RuleCancelToken();
 +      final roads = await task.loading(
 +        message: '正在获取播放列表',
 +        barrierDismissible: isDesktop(),
 +        onCancel: token.cancel,
-+        action: () => plugin.queryChapterRoads(item.src, cancelToken: token),
++        action: () =>
++            plugin.queryChapterRoads(hit.item.src, cancelToken: token),
 +      );
 +      if (roads.isEmpty) throw ChapterErrorException(plugin.name);
 +      task.withContext(
@@ -227,141 +1209,237 @@ index 0000000..3e8c082
 +          '/video/',
 +          arguments: OnlineVideoPlaybackArgs.fromMediaSearch(
 +            plugin: plugin,
-+            title: item.name,
-+            src: item.src,
++            title: hit.item.name,
++            src: hit.item.src,
 +            roads: roads,
++            cover: widget.title.cover?.toString() ?? '',
 +          ),
 +        ),
 +      );
 +    }, errorMessage: '未能获取播放列表，请试试其他来源');
 +  }
 +
-+  String _sourceStatus(PluginSearchStatus status, int count) =>
-+      switch (status) {
-+        PluginSearchStatus.pending => '检索中…',
-+        PluginSearchStatus.success => '$count 个结果',
-+        PluginSearchStatus.noResult => '无匹配结果',
-+        PluginSearchStatus.error => '检索失败，可重新搜索',
-+        PluginSearchStatus.captcha => '来源要求验证',
-+      };
-+
 +  @override
 +  Widget build(BuildContext context) {
-+    final firstResultSource = _sources.entries
-+        .where((entry) => entry.value.items.isNotEmpty)
-+        .firstOrNull
-+        ?.key;
-+    return Scaffold(
-+      appBar: const SysAppBar(title: Text('影视搜索')),
-+      body: SafeArea(
-+        top: false,
-+        child: Center(
-+          child: ConstrainedBox(
-+            constraints: const BoxConstraints(maxWidth: 760),
-+            child: Padding(
-+              padding: const EdgeInsets.symmetric(horizontal: 20),
-+              child: Column(
-+                crossAxisAlignment: CrossAxisAlignment.stretch,
-+                children: [
-+                  Padding(
-+                    padding: const EdgeInsets.symmetric(vertical: 12),
-+                    child: SearchBar(
-+                      controller: _input,
-+                      hintText: '搜索电视剧、电影或综艺',
-+                      textInputAction: TextInputAction.search,
-+                      onSubmitted: _submit,
-+                      leading: IconButton(
-+                        tooltip: '搜索',
-+                        onPressed: () => _submit(_input.text),
-+                        icon: const Icon(Icons.search_rounded),
-+                      ),
-+                    ),
-+                  ),
-+                  if (_submitted && _sources.isEmpty)
-+                    Padding(
-+                      padding: const EdgeInsets.only(top: 24),
-+                      child: Column(
-+                        children: [
-+                          const Text('请先导入支持 API 搜索的点播规则'),
-+                          TextButton(
-+                            onPressed: () async {
-+                              await context.pushNamed('/settings/plugin/');
-+                              if (mounted) _submit(_input.text);
-+                            },
-+                            child: const Text('规则管理'),
-+                          ),
-+                        ],
-+                      ),
-+                    )
-+                  else
-+                    Expanded(
-+                      child: ListView(
-+                        keyboardDismissBehavior:
-+                            ScrollViewKeyboardDismissBehavior.onDrag,
-+                        children: [
-+                          for (final entry in _sources.entries)
-+                            if (entry.value.items.isEmpty)
-+                              ListTile(
-+                                title: Text(entry.key.name),
-+                                subtitle: Text(
-+                                  _sourceStatus(entry.value.status, 0),
-+                                ),
-+                                trailing:
-+                                    entry.value.status ==
-+                                        PluginSearchStatus.pending
-+                                    ? const LoadingIndicator(size: 20)
-+                                    : null,
-+                              )
-+                            else
-+                              ExpansionTile(
-+                                key: ObjectKey(entry.key),
-+                                title: Text(entry.key.name),
-+                                subtitle: Text(
-+                                  _sourceStatus(
-+                                    entry.value.status,
-+                                    entry.value.items.length,
-+                                  ),
-+                                ),
-+                                initiallyExpanded:
-+                                    entry.key == firstResultSource,
-+                                children: [
-+                                  for (final item in entry.value.items)
-+                                    ListTile(
-+                                      title: Text(item.name),
-+                                      trailing: const Icon(
-+                                        Icons.play_arrow_rounded,
-+                                      ),
-+                                      onTap: () => _openResult(entry.key, item),
-+                                    ),
-+                                ],
-+                              ),
-+                        ],
-+                      ),
-+                    ),
-+                ],
++    final title = widget.title;
++    final cover = title.cover;
++    final fallback = SizedBox(
++      width: 38,
++      height: 54,
++      child: Icon(
++        Icons.movie_outlined,
++        color: Theme.of(context).colorScheme.onSurfaceVariant,
++      ),
++    );
++    return Card(
++      clipBehavior: Clip.antiAlias,
++      child: ListTile(
++        leading: cover == null
++            ? fallback
++            : Image.network(
++                cover.toString(),
++                width: 38,
++                height: 54,
++                fit: BoxFit.cover,
++                errorBuilder: (_, _, _) => fallback,
 +              ),
-+            ),
-+          ),
++        title: Text(title.name, maxLines: 2, overflow: TextOverflow.ellipsis),
++        subtitle: Text(
++          [
++            if (title.category != MediaCategory.unknown) title.category.label,
++            if (title.year.isNotEmpty) title.year,
++            '${title.sourceCount} 个来源',
++          ].join(' · '),
++        ),
++        onTap: _play,
++        trailing: StreamBuilder<void>(
++          stream: MediaLibrary.changes,
++          builder: (context, _) {
++            final saved = MediaLibrary.titles.any(
++              (entry) => entry.id == title.id,
++            );
++            return IconButton(
++              tooltip: saved ? '从片单移除' : '加入片单',
++              icon: Icon(saved ? Icons.bookmark : Icons.bookmark_border),
++              onPressed: () async {
++                try {
++                  await MediaLibrary.setSaved(title, !saved);
++                } catch (_) {
++                  KazumiDialog.showToast(message: '片单保存失败');
++                }
++              },
++            );
++          },
 +        ),
 +      ),
 +    );
 +  }
 +}
+diff --git a/lib/pages/search/media_watchlist_page.dart b/lib/pages/search/media_watchlist_page.dart
+new file mode 100644
+index 0000000..12fa9fb
+--- /dev/null
++++ b/lib/pages/search/media_watchlist_page.dart
+@@ -0,0 +1,135 @@
++import 'package:flutter/material.dart';
++import 'package:flutter_mobx/flutter_mobx.dart';
++import 'package:flutter_modular/flutter_modular.dart';
++import 'package:kazumi/bean/appbar/sys_app_bar.dart';
++import 'package:kazumi/bean/dialog/dialog_helper.dart';
++import 'package:kazumi/modules/history/history_module.dart';
++import 'package:kazumi/pages/history/history_controller.dart';
++import 'package:kazumi/pages/search/media_search_page.dart';
++import 'package:kazumi/plugins/plugins_controller.dart';
++import 'package:kazumi/services/media/media_library.dart';
++import 'package:kazumi/services/player/history_playback_service.dart';
++import 'package:kazumi/services/plugin/rule_engine_models.dart';
++import 'package:kazumi/utils/device.dart';
++
++class MediaWatchlistPage extends StatelessWidget {
++  const MediaWatchlistPage({super.key, required this.pluginsController});
++
++  final PluginsController pluginsController;
++
++  @override
++  Widget build(BuildContext context) => Scaffold(
++    appBar: const SysAppBar(title: Text('我的片单')),
++    body: SafeArea(
++      child: StreamBuilder<void>(
++        stream: MediaLibrary.changes,
++        builder: (context, _) {
++          final titles = MediaLibrary.titles;
++          return ListView(
++            padding: const EdgeInsets.all(16),
++            children: [
++              const MediaContinueWatching(),
++              if (titles.isEmpty) const Center(child: Text('在影视搜索结果中收藏影片')),
++              for (final title in titles)
++                MediaTitleTile(
++                  key: ValueKey(title.id),
++                  title: title,
++                  pluginsController: pluginsController,
++                ),
++            ],
++          );
++        },
++      ),
++    ),
++  );
++}
++
++class MediaContinueWatching extends StatefulWidget {
++  const MediaContinueWatching({super.key});
++
++  @override
++  State<MediaContinueWatching> createState() => _MediaContinueWatchingState();
++}
++
++class _MediaContinueWatchingState extends State<MediaContinueWatching>
++    with KazumiDialogOwner {
++  late final _history = inject<HistoryController>();
++
++  Future<void> _play(History item) async {
++    if (dialogs.isRunning) return;
++    await dialogs.run((task) async {
++      final token = RuleCancelToken();
++      final result = await task.loading(
++        message: '正在恢复播放',
++        barrierDismissible: isDesktop(),
++        onCancel: token.cancel,
++        action: () =>
++            inject<HistoryPlaybackService>().open(item, cancelToken: token),
++      );
++      switch (result) {
++        case HistoryPlaybackReady(:final args):
++          task.withContext(
++            (context) => context.pushNamed('/video/', arguments: args),
++          );
++        case HistoryPlaybackUnavailable(:final reason):
++          KazumiDialog.showToast(message: reason);
++      }
++    }, errorMessage: '暂时无法继续播放');
++  }
++
++  @override
++  Widget build(BuildContext context) => Observer(
++    builder: (context) {
++      final entries =
++          _history.histories
++              .where(
++                (entry) =>
++                    !entry.bangumiItem.hasBangumiSubject &&
++                    (entry
++                                .progresses[entry.lastWatchEpisode]
++                                ?.progress
++                                .inSeconds ??
++                            0) >
++                        0,
++              )
++              .toList()
++            ..sort((a, b) => b.lastWatchTime.compareTo(a.lastWatchTime));
++      if (entries.isEmpty) return const SizedBox.shrink();
++      return Column(
++        crossAxisAlignment: CrossAxisAlignment.stretch,
++        children: [
++          Padding(
++            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
++            child: Text('继续观看', style: Theme.of(context).textTheme.titleMedium),
++          ),
++          for (final entry in entries.take(4))
++            ListTile(
++              leading: const Icon(Icons.play_circle_outline),
++              title: Text(
++                entry.bangumiItem.nameCn,
++                maxLines: 1,
++                overflow: TextOverflow.ellipsis,
++              ),
++              subtitle: Text(
++                [
++                  entry.lastWatchEpisodeName.isEmpty
++                      ? '第 ${entry.lastWatchEpisode} 集'
++                      : entry.lastWatchEpisodeName,
++                  entry.adapterName,
++                  _timestamp(
++                    entry.progresses[entry.lastWatchEpisode]!.progress,
++                  ),
++                ].join(' · '),
++              ),
++              onTap: () => _play(entry),
++            ),
++        ],
++      );
++    },
++  );
++
++  String _timestamp(Duration position) {
++    final seconds = (position.inSeconds % 60).toString().padLeft(2, '0');
++    return '${position.inMinutes}:$seconds';
++  }
++}
 diff --git a/lib/pages/search/search_module.dart b/lib/pages/search/search_module.dart
-index 67c7c23..7dd99ad 100644
+index 67c7c23..fe894d3 100644
 --- a/lib/pages/search/search_module.dart
 +++ b/lib/pages/search/search_module.dart
-@@ -1,7 +1,9 @@
+@@ -1,7 +1,10 @@
  import 'package:flutter_modular/flutter_modular.dart';
  import 'package:kazumi/pages/search/image_search_page.dart';
 +import 'package:kazumi/pages/search/media_search_page.dart';
++import 'package:kazumi/pages/search/media_watchlist_page.dart';
  import 'package:kazumi/pages/search/search_controller.dart';
  import 'package:kazumi/pages/search/search_page.dart';
 +import 'package:kazumi/plugins/plugins_controller.dart';
  import 'package:kazumi/utils/search_parser.dart';
  
  void _provideSearchController(Scoped scoped) {
-@@ -27,6 +29,13 @@ final searchModule = createModule(
+@@ -17,6 +20,7 @@ final searchModule = createModule(
+         provide: _provideSearchController,
+         child: (context, state) => SearchPage(
+           controller: context.read<SearchPageController>(),
++          pluginsController: inject<PluginsController>(),
+           initialQuery: state.uri.queryParameters['query'] ?? '',
+         ),
+       )
+@@ -27,11 +31,25 @@ final searchModule = createModule(
            controller: context.read<SearchPageController>(),
          ),
        )
@@ -372,14 +1450,150 @@ index 67c7c23..7dd99ad 100644
 +          initialQuery: state.uri.queryParameters['query'] ?? '',
 +        ),
 +      )
++      ..route(
++        '/watchlist',
++        child: (context, state) => MediaWatchlistPage(
++          pluginsController: inject<PluginsController>(),
++        ),
++      )
        ..route(
          '/:tag',
          provide: _provideSearchController,
+         child: (context, state) => SearchPage(
+           controller: context.read<SearchPageController>(),
++          pluginsController: inject<PluginsController>(),
+           initialQuery: SearchParser.fromFilterState(SearchFilterState(
+               tags: [Uri.decodeComponent(state['tag'] ?? '')])),
+         ),
 diff --git a/lib/pages/search/search_page.dart b/lib/pages/search/search_page.dart
-index 61693d8..01458f7 100644
+index 61693d8..27b9502 100644
 --- a/lib/pages/search/search_page.dart
 +++ b/lib/pages/search/search_page.dart
-@@ -370,8 +370,23 @@ class _SearchPageState extends State<SearchPage> {
+@@ -13,6 +13,9 @@ import 'package:kazumi/bean/widget/loading_indicator.dart';
+ import 'package:kazumi/bean/widget/empty_state_widget.dart';
+ import 'package:kazumi/bean/widget/state_presentation.dart';
+ import 'package:kazumi/modules/bangumi/bangumi_item.dart';
++import 'package:kazumi/modules/search/media_title.dart';
++import 'package:kazumi/pages/search/media_search_page.dart';
++import 'package:kazumi/plugins/plugins_controller.dart';
+ import 'package:kazumi/pages/search/search_controller.dart';
+ import 'package:kazumi/services/storage/storage.dart';
+ import 'package:kazumi/utils/constants.dart';
+@@ -27,10 +30,12 @@ class SearchPage extends StatefulWidget {
+     super.key,
+     required this.controller,
+     this.initialQuery = '',
++    this.pluginsController,
+   });
+ 
+   final SearchPageController controller;
+   final String initialQuery;
++  final PluginsController? pluginsController;
+ 
+   @override
+   State<SearchPage> createState() => _SearchPageState();
+@@ -44,6 +49,10 @@ class _SearchPageState extends State<SearchPage> {
+   final _searchHeaderKey = GlobalKey();
+   String? _submittedQuery;
+   bool _managingHistory = false;
++  int _mediaRevision = 0;
++  MediaCategory? _category;
++
++  bool get _showBangumi => _category == null || _category == MediaCategory.anime;
+ 
+   SearchPageController get _controller => widget.controller;
+   bool get _hasSearched => _submittedQuery != null;
+@@ -80,7 +89,11 @@ class _SearchPageState extends State<SearchPage> {
+     final query = SearchParser.fromFilterState(filters);
+     _inputFocus.unfocus();
+     _writeInput(query);
+-    setState(() => _submittedQuery = query);
++    setState(() {
++      _submittedQuery = query;
++      _mediaRevision++;
++      if (filters.keyword.isEmpty || filters.isIdSearch) _category = null;
++    });
+     final request = _controller.searchBangumi(query, type: 'init');
+     if (_scroll.hasClients) _scroll.jumpTo(0);
+     await request;
+@@ -96,7 +109,7 @@ class _SearchPageState extends State<SearchPage> {
+ 
+   void _loadMore() {
+     final query = _submittedQuery;
+-    if (query != null) _controller.searchBangumi(query);
++    if (query != null && _showBangumi) _controller.searchBangumi(query);
+   }
+ 
+   Future<void> _showFilters() async {
+@@ -129,6 +142,7 @@ class _SearchPageState extends State<SearchPage> {
+     _writeInput('');
+     setState(() {
+       _submittedQuery = null;
++      _category = null;
+       _managingHistory = false;
+     });
+     if (_scroll.hasClients) _scroll.jumpTo(0);
+@@ -141,7 +155,7 @@ class _SearchPageState extends State<SearchPage> {
+       builder: (context, value, child) => SearchBar(
+         controller: _input,
+         focusNode: _inputFocus,
+-        hintText: '搜索番剧名称',
++        hintText: '搜索番剧、电影、剧集或综艺',
+         textInputAction: TextInputAction.search,
+         constraints: const BoxConstraints(minHeight: 64),
+         elevation: const WidgetStatePropertyAll(0),
+@@ -272,7 +286,7 @@ class _SearchPageState extends State<SearchPage> {
+         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+           Row(children: [
+             Expanded(
+-                child: Text('搜索结果',
++                child: Text('Bangumi 番剧',
+                     style: Theme.of(context)
+                         .textTheme
+                         .titleMedium
+@@ -367,11 +381,59 @@ class _SearchPageState extends State<SearchPage> {
+     ];
+   }
+ 
++  List<Widget> _unifiedResults(double width) {
++    final filter = SearchParser(_submittedQuery!).toFilterState();
++    final plugins = widget.pluginsController;
++    final hasKeyword = filter.keyword.isNotEmpty && !filter.isIdSearch;
++    return [
++      if (hasKeyword && plugins != null) ...[
++        SliverToBoxAdapter(
++          child: Padding(
++            padding: const EdgeInsets.only(bottom: 12),
++            child: Wrap(
++              spacing: 8,
++              children: [
++                for (final category in <MediaCategory?>[
++                  null, MediaCategory.anime, MediaCategory.movie,
++                  MediaCategory.series, MediaCategory.variety,
++                ])
++                  ChoiceChip(
++                    label: Text(category?.label ?? '全部'),
++                    selected: _category == category,
++                    onSelected: (_) => setState(() => _category = category),
++                  ),
++              ],
++            ),
++          ),
++        ),
++        SliverToBoxAdapter(
++          child: MediaSearchResults(
++            pluginsController: plugins,
++            query: filter.keyword,
++            revision: _mediaRevision,
++            category: _category,
++          ),
++        ),
++      ],
++      if (_showBangumi)
++        Observer(builder: (_) => SliverMainAxisGroup(slivers: _resultSlivers(width))),
++    ];
++  }
++
    @override
    Widget build(BuildContext context) {
      return Scaffold(
@@ -387,24 +1601,48 @@ index 61693d8..01458f7 100644
 -          backgroundColor: Colors.transparent, title: Text('番剧搜索')),
 +      appBar: SysAppBar(
 +        backgroundColor: Colors.transparent,
-+        title: const Text('番剧搜索'),
++        title: const Text('搜索'),
 +        actions: [
-+          TextButton(
-+            onPressed: () {
-+              _inputFocus.unfocus();
-+              final target = Uri(
-+                path: '/search/media',
-+                queryParameters: {'query': _input.text.trim()},
-+              );
-+              context.pushNamed(target.toString());
-+            },
-+            child: const Text('影视搜索'),
++          IconButton(
++            tooltip: '我的片单',
++            onPressed: () => context.pushNamed('/search/watchlist'),
++            icon: const Icon(Icons.bookmark_border_rounded),
 +          ),
 +        ],
 +      ),
        body: SafeArea(
            top: false,
            child: LayoutBuilder(builder: (context, constraints) {
+@@ -400,12 +462,10 @@ class _SearchPageState extends State<SearchPage> {
+                     child: _header()),
+               Expanded(
+                   child: _hasSearched
+-                      ? Observer(
+-                          builder: (_) => scrollView([
+-                                if (!pinSearch)
+-                                  SliverToBoxAdapter(child: _header()),
+-                                ..._resultSlivers(width),
+-                              ]))
++                      ? scrollView([
++                          if (!pinSearch) SliverToBoxAdapter(child: _header()),
++                          ..._unifiedResults(width),
++                        ])
+                       : scrollView([
+                           SliverToBoxAdapter(child: _header()),
+                           SliverToBoxAdapter(child: _discovery()),
+diff --git a/lib/pages/settings/player_settings.dart b/lib/pages/settings/player_settings.dart
+index 322325e..76a8750 100644
+--- a/lib/pages/settings/player_settings.dart
++++ b/lib/pages/settings/player_settings.dart
+@@ -365,7 +365,7 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
+                   setState(() {});
+                 },
+                 title: Text('广告过滤'),
+-                description: Text('强制启用HLS广告过滤，忽略规则设置'),
++                description: Text('为播放来源默认开启 HLS 广告过滤，单独设置的来源优先'),
+                 initialValue: forceAdBlocker,
+               ),
+               SettingsTile.switchTile(
 diff --git a/lib/pages/video/player_content_tabs.dart b/lib/pages/video/player_content_tabs.dart
 index 636958b..a9a0982 100644
 --- a/lib/pages/video/player_content_tabs.dart
@@ -419,18 +1657,20 @@ index 636958b..a9a0982 100644
                        if (index == 0) onEpisodesSelected();
                      },
 diff --git a/lib/pages/video/video_controller.dart b/lib/pages/video/video_controller.dart
-index 08b310b..bc15336 100644
+index 08b310b..e366887 100644
 --- a/lib/pages/video/video_controller.dart
 +++ b/lib/pages/video/video_controller.dart
-@@ -2,6 +2,7 @@ import 'dart:async';
+@@ -2,7 +2,9 @@ import 'dart:async';
  import 'package:flutter_modular/flutter_modular.dart';
  import 'package:kazumi/modules/roads/road_module.dart';
  import 'package:kazumi/pages/video/video_playback_args.dart';
 +import 'package:kazumi/plugins/api_rule_config.dart';
  import 'package:kazumi/plugins/plugins.dart';
++import 'package:kazumi/services/player/source_ad_filter.dart';
  import 'package:kazumi/pages/history/history_controller.dart';
  import 'package:kazumi/pages/player/player_controller.dart';
-@@ -11,6 +12,7 @@ import 'package:kazumi/modules/history/history_module.dart';
+ import 'package:kazumi/modules/bangumi/bangumi_item.dart';
+@@ -11,6 +13,7 @@ import 'package:kazumi/modules/history/history_module.dart';
  import 'package:kazumi/repositories/download_repository.dart';
  import 'package:kazumi/services/download/download_manager.dart';
  import 'package:kazumi/services/video_source/services.dart';
@@ -438,7 +1678,7 @@ index 08b310b..bc15336 100644
  import 'package:kazumi/bean/dialog/dialog_helper.dart';
  import 'package:mobx/mobx.dart';
  import 'package:kazumi/services/logging/logger.dart';
-@@ -272,6 +274,17 @@ abstract class _VideoPageController with Store implements Disposable {
+@@ -272,6 +275,17 @@ abstract class _VideoPageController with Store implements Disposable {
      return (listIndex: index + 1, roadIndex: roadIndex);
    }
  
@@ -456,7 +1696,7 @@ index 08b310b..bc15336 100644
    int getHistoryOffsetFor(PlaybackHistoryIdentity identity) {
      final playResume = GStorage.getSetting(SettingsKeys.playResume);
      if (playResume != true) {
-@@ -464,7 +477,7 @@ abstract class _VideoPageController with Store implements Disposable {
+@@ -464,7 +478,7 @@ abstract class _VideoPageController with Store implements Disposable {
        resolvedEpisode.pageUrl,
      );
  
@@ -465,7 +1705,7 @@ index 08b310b..bc15336 100644
        urlItem,
        offset,
        resolvedEpisode: resolvedEpisode,
-@@ -543,6 +556,7 @@ abstract class _VideoPageController with Store implements Disposable {
+@@ -543,6 +557,7 @@ abstract class _VideoPageController with Store implements Disposable {
      PlaybackInitParams params,
      AsyncSession session,
    ) async {
@@ -473,7 +1713,7 @@ index 08b310b..bc15336 100644
      final danmakuSession = _danmakuSessions.begin();
      playerController.danmaku.beginDanmakuLoad();
      try {
-@@ -586,28 +600,23 @@ abstract class _VideoPageController with Store implements Disposable {
+@@ -586,28 +601,23 @@ abstract class _VideoPageController with Store implements Disposable {
      return downloadManager.getLocalVideoPath(episode);
    }
  
@@ -512,6 +1752,27 @@ index 08b310b..bc15336 100644
  
        if (session.isStale) {
          return;
+@@ -616,9 +626,6 @@ abstract class _VideoPageController with Store implements Disposable {
+       KazumiLogger()
+           .i('VideoPageController: resolved video URL: ${source.url}');
+ 
+-      final bool forceAdBlocker =
+-          GStorage.getSetting(SettingsKeys.forceAdBlocker);
+-
+       final params = PlaybackInitParams(
+         videoUrl: source.url,
+         offset: source.offset,
+@@ -637,7 +644,9 @@ abstract class _VideoPageController with Store implements Disposable {
+           if (currentPlugin.referer.isNotEmpty)
+             'referer': currentPlugin.referer,
+         },
+-        adBlockerEnabled: forceAdBlocker || currentPlugin.adBlocker,
++        adBlockerEnabled: SourceAdFilter.enabled(
++          currentPlugin.name, ruleDefault: currentPlugin.adBlocker,
++        ),
+         episodeTitle: resolvedEpisode.displayTitle,
+         referer: currentPlugin.referer,
+         currentRoad: resolvedEpisode.roadIndex,
 @@ -672,6 +681,37 @@ abstract class _VideoPageController with Store implements Disposable {
      }
    }
@@ -596,7 +1857,7 @@ index aa774e7..fe8c9f9 100644
              ),
            ),
 diff --git a/lib/pages/video/video_playback_args.dart b/lib/pages/video/video_playback_args.dart
-index d28b9f1..d7fa3df 100644
+index d28b9f1..670194d 100644
 --- a/lib/pages/video/video_playback_args.dart
 +++ b/lib/pages/video/video_playback_args.dart
 @@ -1,3 +1,6 @@
@@ -606,7 +1867,7 @@ index d28b9f1..d7fa3df 100644
  import 'package:kazumi/modules/bangumi/bangumi_item.dart';
  import 'package:kazumi/modules/download/download_module.dart';
  import 'package:kazumi/modules/roads/road_module.dart';
-@@ -21,6 +24,41 @@ class OnlineVideoPlaybackArgs extends VideoPlaybackArgs {
+@@ -21,6 +24,42 @@ class OnlineVideoPlaybackArgs extends VideoPlaybackArgs {
      required this.roads,
    });
  
@@ -615,6 +1876,7 @@ index d28b9f1..d7fa3df 100644
 +    required String title,
 +    required String src,
 +    required List<Road> roads,
++    String cover = '',
 +  }) {
 +    // Preserve the existing player and history model with a stable local ID
 +    // that cannot be confused with a Bangumi subject ID.
@@ -630,7 +1892,7 @@ index d28b9f1..d7fa3df 100644
 +        airDate: '',
 +        airWeekday: 0,
 +        rank: 0,
-+        images: {},
++        images: {if (cover.isNotEmpty) 'large': cover},
 +        tags: [],
 +        alias: [],
 +        ratingScore: 0,
@@ -648,16 +1910,333 @@ index d28b9f1..d7fa3df 100644
    final Plugin plugin;
    final String title;
    final String src;
+diff --git a/lib/services/media/media_library.dart b/lib/services/media/media_library.dart
+new file mode 100644
+index 0000000..0f5c7bc
+--- /dev/null
++++ b/lib/services/media/media_library.dart
+@@ -0,0 +1,48 @@
++import 'dart:convert';
++
++import 'package:kazumi/modules/search/media_title.dart';
++import 'package:kazumi/services/storage/storage.dart';
++import 'package:kazumi/utils/async_serial_queue.dart';
++
++class MediaLibrary {
++  static final _writes = AsyncSerialQueue();
++
++  static String? _loadedValue;
++  static List<MediaTitle> _titles = const [];
++
++  static List<MediaTitle> get titles {
++    final raw = GStorage.getSetting(SettingsKeys.mediaWatchlist);
++    if (raw == _loadedValue) return _titles;
++
++    final next = <MediaTitle>[];
++    try {
++      final value = jsonDecode(raw);
++      if (value is List) {
++        for (final entry in value.whereType<Map>()) {
++          try {
++            final title = MediaTitle.fromJson(Map<String, dynamic>.from(entry));
++            if (title.hits.isNotEmpty) next.add(title);
++          } on TypeError {
++            continue;
++          }
++        }
++      }
++    } on FormatException {
++      // Treat an unreadable local setting as an empty list.
++    }
++    _loadedValue = raw;
++    return _titles = List.unmodifiable(next);
++  }
++
++  static Stream<void> get changes =>
++      GStorage.watchSettings([SettingsKeys.mediaWatchlist]);
++
++  static Future<void> setSaved(MediaTitle title, bool saved) => _writes.run(() {
++    final next = titles.where((entry) => entry.id != title.id).toList();
++    if (saved) next.insert(0, title);
++    return GStorage.putSetting(
++      SettingsKeys.mediaWatchlist,
++      jsonEncode(next.map((entry) => entry.toJson()).toList()),
++    );
++  });
++}
+diff --git a/lib/services/player/playback_markers.dart b/lib/services/player/playback_markers.dart
+new file mode 100644
+index 0000000..2bb6bf4
+--- /dev/null
++++ b/lib/services/player/playback_markers.dart
+@@ -0,0 +1,139 @@
++import 'dart:convert';
++
++import 'package:kazumi/services/storage/storage.dart';
++import 'package:kazumi/utils/async_serial_queue.dart';
++
++enum PlaybackMarkerScope {
++  title('当前作品'),
++  road('当前线路'),
++  episode('当前线路的本集');
++
++  const PlaybackMarkerScope(this.label);
++  final String label;
++}
++
++enum PlaybackMarkerSegment {
++  intro('片头'),
++  outro('片尾');
++
++  const PlaybackMarkerSegment(this.label);
++  final String label;
++}
++
++typedef PlaybackMarkerTarget = ({PlaybackMarkerSegment segment, Duration end});
++
++class PlaybackMarkers {
++  const PlaybackMarkers({
++    this.intro = 0,
++    this.outro = 0,
++    this.automatic = true,
++    this.nextEpisode = true,
++  });
++
++  final int intro;
++  final int outro;
++  final bool automatic;
++  final bool nextEpisode;
++
++  factory PlaybackMarkers.fromJson(Map<String, dynamic> json) =>
++      PlaybackMarkers(
++        intro: (json['intro'] as int? ?? 0).clamp(0, 86400),
++        outro: (json['outro'] as int? ?? 0).clamp(0, 86400),
++        automatic: json['automatic'] != false,
++        nextEpisode: json['nextEpisode'] != false,
++      );
++
++  Map<String, Object> toJson() => {
++    'intro': intro,
++    'outro': outro,
++    'automatic': automatic,
++    'nextEpisode': nextEpisode,
++  };
++
++  PlaybackMarkerTarget? targetAt(Duration position, Duration duration) {
++    if (duration <= Duration.zero ||
++        position.isNegative ||
++        position >= duration)
++      return null;
++    final introEnd = Duration(seconds: intro);
++    final outroLength = Duration(seconds: outro);
++    final ending = outroLength > Duration.zero && outroLength <= duration ~/ 4
++        ? duration - outroLength
++        : duration;
++    if (introEnd > Duration.zero && introEnd < ending && position < introEnd) {
++      return (segment: PlaybackMarkerSegment.intro, end: introEnd);
++    }
++    if (ending < duration && position >= ending) {
++      return (segment: PlaybackMarkerSegment.outro, end: duration);
++    }
++    return null;
++  }
++}
++
++class PlaybackMarkerKey {
++  const PlaybackMarkerKey({
++    required this.subjectId,
++    required this.source,
++    required this.road,
++    required this.episode,
++  });
++
++  final int subjectId;
++  final String source;
++  final String road;
++  final int episode;
++
++  String forScope(PlaybackMarkerScope scope) => jsonEncode([
++    subjectId,
++    if (scope != PlaybackMarkerScope.title) ...[source, road],
++    if (scope == PlaybackMarkerScope.episode) episode,
++  ]);
++
++  PlaybackMarkers? resolve(Map<String, PlaybackMarkers> marks) {
++    for (final scope in PlaybackMarkerScope.values.reversed) {
++      final match = marks[forScope(scope)];
++      if (match != null) return match;
++    }
++    return null;
++  }
++}
++
++class PlaybackMarkerStore {
++  static final _writes = AsyncSerialQueue();
++
++  static Map<String, PlaybackMarkers> load() {
++    final result = <String, PlaybackMarkers>{};
++    try {
++      final data = jsonDecode(
++        GStorage.getSetting(SettingsKeys.playbackSkipMarkers),
++      );
++      if (data is Map<String, dynamic>) {
++        for (final entry in data.entries) {
++          if (entry.value is Map<String, dynamic>) {
++            result[entry.key] = PlaybackMarkers.fromJson(entry.value);
++          }
++        }
++      }
++    } on FormatException {
++      return {};
++    } on TypeError {
++      return {};
++    }
++    return result;
++  }
++
++  static Future<void> save(String key, PlaybackMarkers? markers) => _writes.run(
++    () {
++      final values = load();
++      if (markers == null) {
++        values.remove(key);
++      } else {
++        values[key] = markers;
++      }
++      return GStorage.putSetting(
++        SettingsKeys.playbackSkipMarkers,
++        jsonEncode(values.map((id, markers) => MapEntry(id, markers.toJson()))),
++      );
++    },
++  );
++}
+diff --git a/lib/services/player/source_ad_filter.dart b/lib/services/player/source_ad_filter.dart
+new file mode 100644
+index 0000000..0564cba
+--- /dev/null
++++ b/lib/services/player/source_ad_filter.dart
+@@ -0,0 +1,59 @@
++import 'dart:convert';
++
++import 'package:kazumi/services/storage/storage.dart';
++import 'package:kazumi/utils/async_serial_queue.dart';
++
++enum SourceAdFilterMode {
++  inherit('跟随播放设置和规则'),
++  enabled('为此来源开启'),
++  disabled('为此来源关闭');
++
++  const SourceAdFilterMode(this.label);
++  final String label;
++}
++
++class SourceAdFilter {
++  static final _writes = AsyncSerialQueue();
++
++  static Map<String, dynamic> _load() {
++    try {
++      final value = jsonDecode(
++        GStorage.getSetting(SettingsKeys.sourceAdFilterOverrides),
++      );
++      return value is Map<String, dynamic> ? value : {};
++    } on FormatException {
++      return {};
++    }
++  }
++
++  static SourceAdFilterMode mode(String source) => switch (_load()[source]) {
++    true => SourceAdFilterMode.enabled,
++    false => SourceAdFilterMode.disabled,
++    _ => SourceAdFilterMode.inherit,
++  };
++
++  static bool enabled(String source, {required bool ruleDefault}) =>
++      switch (mode(source)) {
++        SourceAdFilterMode.inherit =>
++          GStorage.getSetting(SettingsKeys.forceAdBlocker) || ruleDefault,
++        SourceAdFilterMode.enabled => true,
++        SourceAdFilterMode.disabled => false,
++      };
++
++  static Future<void> setMode(String source, SourceAdFilterMode mode) =>
++      _writes.run(() {
++        final values = _load();
++        switch (mode) {
++          case SourceAdFilterMode.inherit:
++            values.remove(source);
++          case SourceAdFilterMode.enabled:
++            values[source] = true;
++          case SourceAdFilterMode.disabled:
++            values[source] = false;
++        }
++        return GStorage.putSetting(
++          SettingsKeys.sourceAdFilterOverrides,
++          jsonEncode(values),
++        );
++      });
++}
+diff --git a/lib/services/plugin/api_rule_strategy.dart b/lib/services/plugin/api_rule_strategy.dart
+index 86387cf..f734801 100644
+--- a/lib/services/plugin/api_rule_strategy.dart
++++ b/lib/services/plugin/api_rule_strategy.dart
+@@ -174,7 +174,15 @@ class ApiRuleStrategy {
+         final src = template.isEmpty
+             ? source
+             : template.replaceAll('@source', Uri.encodeComponent(source));
+-        results.add(SearchItem(name: name, src: src));
++        final metadata = node is Map ? node : const <String, Object?>{};
++        results.add(SearchItem(
++          name: name,
++          src: src,
++          year: _stringValue(metadata['vod_year'] ?? metadata['year']),
++          category: _stringValue(metadata['type_name'] ?? metadata['category']),
++          season: _stringValue(metadata['vod_season'] ?? metadata['season']),
++          cover: _stringValue(metadata['vod_pic'] ?? metadata['cover']),
++        ));
+         fragments.add(jsonEncode(node));
+       } on ApiRuleFormatException {
+         rethrow;
+diff --git a/lib/services/storage/settings_keys.dart b/lib/services/storage/settings_keys.dart
+index 8a4f192..c9faaa8 100644
+--- a/lib/services/storage/settings_keys.dart
++++ b/lib/services/storage/settings_keys.dart
+@@ -43,6 +43,15 @@ class SettingKey<T> {
+ // Add new settings here. SettingsKeys is the public typed registry used by
+ // callers; new keys can use literal string names directly.
+ class SettingsKeys {
++  static const mediaWatchlist = SettingKey<String>(
++    'mediaWatchlist', '[]', group: SettingGroup.collect,
++  );
++  static const playbackSkipMarkers = SettingKey<String>(
++    'playbackSkipMarkers', '{}', group: SettingGroup.player,
++  );
++  static const sourceAdFilterOverrides = SettingKey<String>(
++    'sourceAdFilterOverrides', '{}', group: SettingGroup.player,
++  );
+   static const hAenable = SettingKey<bool>(
+     _SettingBoxKey.hAenable,
+     true,
 diff --git a/test/media_search_test.dart b/test/media_search_test.dart
 new file mode 100644
-index 0000000..632c556
+index 0000000..1aaca7e
 --- /dev/null
 +++ b/test/media_search_test.dart
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,406 @@
 +import 'dart:async';
 +import 'dart:io';
 +
 +import 'package:flutter/material.dart';
++import 'package:kazumi/modules/bangumi/bangumi_item.dart';
++import 'package:kazumi/modules/search/media_title.dart';
++import 'package:kazumi/modules/search/search_history_module.dart';
++import 'package:kazumi/pages/search/search_controller.dart';
++import 'package:kazumi/pages/search/search_page.dart';
++import 'package:kazumi/plugins/api_rule_config.dart';
++import 'package:kazumi/services/media/media_library.dart';
++import 'package:kazumi/services/player/playback_markers.dart';
++import 'package:kazumi/services/player/source_ad_filter.dart';
++import 'package:kazumi/services/plugin/api_rule_strategy.dart';
++import 'package:mobx/mobx.dart';
++
 +import 'package:flutter_test/flutter_test.dart';
 +import 'package:flutter_modular/flutter_modular.dart';
 +import 'package:hive_ce/hive.dart';
@@ -691,6 +2270,146 @@ index 0000000..632c556
 +    PathProviderPlatform.instance = originalPaths;
 +    await directory.delete(recursive: true);
 +  });
++
++  testWidgets('main search presents grouped film sources and filters locally', (
++    tester,
++  ) async {
++    final first = _SearchPlugin('来源一', usesApiSearch: true);
++    final second = _SearchPlugin('来源二', usesApiSearch: true);
++    final plugins = PluginsController()..pluginList.addAll([first, second]);
++    final bangumi = _SearchBangumi();
++    await tester.pumpWidget(
++      MaterialApp(
++        home: SearchPage(controller: bangumi, pluginsController: plugins),
++      ),
++    );
++    await tester.enterText(find.byType(TextField), '武林外传');
++    await tester.testTextInput.receiveAction(TextInputAction.search);
++    await tester.pump();
++    expect(bangumi.queries, contains('武林外传'));
++    first.complete('武林外传', '武林外传', year: '2006', category: '国产剧');
++    await tester.pump(const Duration(milliseconds: 80));
++    expect(find.text('武林外传', skipOffstage: true), findsWidgets);
++    second.complete('武林外传', '武林外传', year: '2006', category: '剧集');
++    await tester.pumpAndSettle();
++    expect(find.text('剧集 · 2006 · 2 个来源'), findsOneWidget);
++    await tester.tap(find.widgetWithText(ChoiceChip, '电影'));
++    await tester.pumpAndSettle();
++    expect(find.text('剧集 · 2006 · 2 个来源'), findsNothing);
++    expect(first.requests.keys, ['武林外传']);
++    expect(second.requests.keys, ['武林外传']);
++  });
++
++  test('MacCMS metadata groups matches while preserving distinct works', () {
++    final response = const ApiRuleStrategy().parseSearch(
++      '{"list":[{"vod_id":11,"vod_name":"武林外传","vod_year":2006,"type_name":"国产剧"}]}',
++      ApiSearchConfig(
++        listPath: r'$.list[*]',
++        namePath: r'$.vod_name',
++        sourcePath: r'$.vod_id',
++      ),
++    );
++    final parsed = response.items.single;
++    expect(parsed.year, '2006');
++    expect(parsed.category, '国产剧');
++    final titles = MediaTitle.group([
++      MediaHit('来源一', parsed),
++      MediaHit(
++        '来源二',
++        SearchItem(name: '武林外传', src: '2', year: '2006', category: '剧集'),
++      ),
++      MediaHit(
++        '来源三',
++        SearchItem(name: '武林外传', src: '3', year: '2011', category: '电影'),
++      ),
++      MediaHit('来源四', SearchItem(name: '武林外传', src: '4')),
++      MediaHit(
++        '来源五',
++        SearchItem(
++          name: '武林外传',
++          src: '5',
++          year: '2006',
++          category: '剧集',
++          season: '2',
++        ),
++      ),
++    ], '武林外传');
++    expect(titles, hasLength(4));
++    expect(titles.first.sourceCount, 2);
++    expect(titles.first.category, MediaCategory.series);
++    expect(titles.last.sourceCount, 1);
++  });
++
++  test('watchlist and source-level ad filter persist independently', () async {
++    final title = MediaTitle.group([
++      MediaHit('测试源', SearchItem(name: '测试片单', src: '1')),
++    ], '测试片单').single;
++    await MediaLibrary.setSaved(title, true);
++    expect(MediaLibrary.titles.single.id, title.id);
++    await MediaLibrary.setSaved(title, false);
++    expect(MediaLibrary.titles, isEmpty);
++    await GStorage.putSetting(SettingsKeys.forceAdBlocker, true);
++    await SourceAdFilter.setMode('测试源', SourceAdFilterMode.disabled);
++    expect(SourceAdFilter.enabled('测试源', ruleDefault: true), isFalse);
++    expect(SourceAdFilter.enabled('其他源', ruleDefault: false), isTrue);
++    await SourceAdFilter.setMode('测试源', SourceAdFilterMode.inherit);
++    await GStorage.putSetting(SettingsKeys.forceAdBlocker, false);
++  });
++
++  test(
++    'episode markers override the show and calculate each ending relative to duration',
++    () {
++      const show = PlaybackMarkerKey(
++        subjectId: 3,
++        source: '来源',
++        road: '线路',
++        episode: 1,
++      );
++      const next = PlaybackMarkerKey(
++        subjectId: 3,
++        source: '来源',
++        road: '线路',
++        episode: 2,
++      );
++      final values = {
++        show.forScope(PlaybackMarkerScope.title): const PlaybackMarkers(
++          intro: 90,
++          outro: 60,
++        ),
++        show.forScope(PlaybackMarkerScope.episode): const PlaybackMarkers(
++          intro: 70,
++        ),
++      };
++      expect(show.resolve(values)!.intro, 70);
++      expect(next.resolve(values)!.intro, 90);
++      final markers = next.resolve(values)!;
++      expect(
++        markers
++            .targetAt(const Duration(seconds: 30), const Duration(minutes: 24))
++            ?.end,
++        const Duration(seconds: 90),
++      );
++      expect(
++        markers
++            .targetAt(const Duration(minutes: 23), const Duration(minutes: 24))
++            ?.segment,
++        PlaybackMarkerSegment.outro,
++      );
++      expect(
++        markers.targetAt(
++          const Duration(minutes: 23),
++          const Duration(minutes: 27),
++        ),
++        isNull,
++      );
++      expect(
++        markers
++            .targetAt(const Duration(minutes: 26), const Duration(minutes: 27))
++            ?.end,
++        const Duration(minutes: 27),
++      );
++    },
++  );
 +
 +  testWidgets('searches API sources directly and discards stale results', (
 +    tester,
@@ -853,11 +2572,18 @@ index 0000000..632c556
 +    return (requests[keyword] = Completer<PluginSearchResponse>()).future;
 +  }
 +
-+  void complete(String keyword, String title) {
++  void complete(
++    String keyword,
++    String title, {
++    String year = '',
++    String category = '',
++  }) {
 +    requests[keyword]!.complete(
 +      PluginSearchResponse(
 +        pluginName: name,
-+        data: [SearchItem(name: title, src: keyword)],
++        data: [
++          SearchItem(name: title, src: keyword, year: year, category: category),
++        ],
 +      ),
 +    );
 +  }
@@ -873,4 +2599,31 @@ index 0000000..632c556
 +
 +  @override
 +  Future<String?> getApplicationSupportPath() async => path;
++}
++
++class _SearchBangumi implements SearchPageController {
++  final queries = <String>[];
++  @override
++  final bangumiList = ObservableList<BangumiItem>();
++  @override
++  final searchHistories = ObservableList<SearchHistory>();
++  @override
++  bool get isLoading => false;
++  @override
++  bool get isTimeOut => false;
++  @override
++  bool get hasMoreSearchResults => false;
++  @override
++  bool get notShowWatchedBangumis => false;
++  @override
++  bool get notShowAbandonedBangumis => false;
++  @override
++  void loadSearchHistories() {}
++  @override
++  Future<void> searchBangumi(String input, {String type = 'add'}) async {
++    queries.add(input);
++  }
++
++  @override
++  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 +}
