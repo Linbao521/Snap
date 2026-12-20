@@ -1,0 +1,876 @@
+diff --git a/lib/modules/bangumi/bangumi_item.dart b/lib/modules/bangumi/bangumi_item.dart
+index 5e15ae7..917ad4b 100644
+--- a/lib/modules/bangumi/bangumi_item.dart
++++ b/lib/modules/bangumi/bangumi_item.dart
+@@ -41,6 +41,9 @@ class BangumiItem {
+   final List<String> metaTags;
+   BangumiInterest? interest;
+ 
++  /// Negative IDs are reserved for source-only playback and history.
++  bool get hasBangumiSubject => id >= 0;
++
+   BangumiItem({
+     required this.id,
+     required this.type,
+diff --git a/lib/pages/history/history_page.dart b/lib/pages/history/history_page.dart
+index 707fab0..491ef6e 100644
+--- a/lib/pages/history/history_page.dart
++++ b/lib/pages/history/history_page.dart
+@@ -220,6 +220,7 @@ class _HistoryCardState extends State<_HistoryCard> with KazumiDialogOwner {
+     return Observer(builder: (context) {
+       // getCollectType reads storage, so track the observable list explicitly.
+       _collectController.collectibles.length;
++      final hasBangumiSubject = widget.history.bangumiItem.hasBangumiSubject;
+       return HistoryRecordTile(
+         history: widget.history,
+         borderRadius: widget.borderRadius,
+@@ -227,8 +228,12 @@ class _HistoryCardState extends State<_HistoryCard> with KazumiDialogOwner {
+         busy: widget.busy,
+         onPlay: _play,
+         onDelete: widget.onDelete,
+-        onDetails: () =>
+-            context.pushNamed('/info/', arguments: widget.history.bangumiItem),
++        onDetails: hasBangumiSubject
++            ? () => context.pushNamed(
++                  '/info/',
++                  arguments: widget.history.bangumiItem,
++                )
++            : null,
+         collectType: CollectType.fromValue(
+             _collectController.getCollectType(widget.history.bangumiItem)),
+         onChangeCollect: _updatingCollect ? null : _changeCollect,
+diff --git a/lib/pages/history/history_record_tile.dart b/lib/pages/history/history_record_tile.dart
+index 2d873b2..79b70f0 100644
+--- a/lib/pages/history/history_record_tile.dart
++++ b/lib/pages/history/history_record_tile.dart
+@@ -21,7 +21,7 @@ class HistoryRecordTile extends StatelessWidget {
+ 
+   final History history;
+   final VoidCallback onPlay;
+-  final VoidCallback onDetails;
++  final VoidCallback? onDetails;
+   final Future<void> Function() onDelete;
+   final CollectType collectType;
+   final ValueChanged<CollectType>? onChangeCollect;
+@@ -229,24 +229,26 @@ class HistoryRecordTile extends StatelessWidget {
+       ),
+       KazumiMenuButton(
+         menuChildren: [
+-          KazumiMenuItem(
+-            onPressed: onDetails,
+-            label: '番剧详情',
+-          ),
+-          SubmenuButton(
+-            menuChildren: [
+-              for (final type in CollectType.values)
+-                KazumiMenuItem(
+-                  selected: collectType == type,
+-                  onPressed: onChangeCollect == null
+-                      ? null
+-                      : () => onChangeCollect!(type),
+-                  label: type.label,
+-                ),
+-            ],
+-            child: Text(collectType.label),
+-          ),
+-          const Divider(),
++          if (onDetails != null) ...[
++            KazumiMenuItem(
++              onPressed: onDetails,
++              label: '番剧详情',
++            ),
++            SubmenuButton(
++              menuChildren: [
++                for (final type in CollectType.values)
++                  KazumiMenuItem(
++                    selected: collectType == type,
++                    onPressed: onChangeCollect == null
++                        ? null
++                        : () => onChangeCollect!(type),
++                    label: type.label,
++                  ),
++              ],
++              child: Text(collectType.label),
++            ),
++            const Divider(),
++          ],
+           KazumiMenuItem(
+             destructive: true,
+             onPressed: onDelete,
+diff --git a/lib/pages/search/media_search_page.dart b/lib/pages/search/media_search_page.dart
+new file mode 100644
+index 0000000..3e8c082
+--- /dev/null
++++ b/lib/pages/search/media_search_page.dart
+@@ -0,0 +1,244 @@
++import 'dart:async';
++
++import 'package:flutter/material.dart';
++import 'package:flutter_modular/flutter_modular.dart';
++import 'package:kazumi/bean/appbar/sys_app_bar.dart';
++import 'package:kazumi/bean/dialog/dialog_helper.dart';
++import 'package:kazumi/bean/widget/loading_indicator.dart';
++import 'package:kazumi/modules/search/plugin_search_module.dart';
++import 'package:kazumi/pages/video/video_playback_args.dart';
++import 'package:kazumi/plugins/plugins.dart';
++import 'package:kazumi/plugins/plugins_controller.dart';
++import 'package:kazumi/services/logging/logger.dart';
++import 'package:kazumi/services/plugin/rule_engine_models.dart';
++import 'package:kazumi/utils/device.dart';
++
++class MediaSearchPage extends StatefulWidget {
++  const MediaSearchPage({
++    super.key,
++    required this.pluginsController,
++    this.initialQuery = '',
++  });
++
++  final PluginsController pluginsController;
++  final String initialQuery;
++
++  @override
++  State<MediaSearchPage> createState() => _MediaSearchPageState();
++}
++
++class _MediaSearchPageState extends State<MediaSearchPage>
++    with KazumiDialogOwner {
++  late final _input = TextEditingController(text: widget.initialQuery);
++  RuleCancelToken? _search;
++  final _sources =
++      <Plugin, ({PluginSearchStatus status, List<SearchItem> items})>{};
++  bool _submitted = false;
++
++  @override
++  void initState() {
++    super.initState();
++    if (widget.initialQuery.trim().isNotEmpty) {
++      WidgetsBinding.instance.addPostFrameCallback((_) {
++        if (mounted) _submit(_input.text);
++      });
++    }
++  }
++
++  @override
++  void dispose() {
++    _search?.cancel();
++    _input.dispose();
++    super.dispose();
++  }
++
++  void _submit(String value) {
++    final keyword = value.trim();
++    if (keyword.isEmpty) return;
++
++    FocusScope.of(context).unfocus();
++    _search?.cancel();
++    final token = _search = RuleCancelToken();
++    final plugins = widget.pluginsController.pluginList
++        .where((plugin) => plugin.usesApiSearch)
++        .toList();
++    setState(() {
++      _submitted = true;
++      _sources.clear();
++      for (final plugin in plugins) {
++        _sources[plugin] = (
++          status: PluginSearchStatus.pending,
++          items: const [],
++        );
++      }
++    });
++    for (final plugin in plugins) {
++      unawaited(_querySource(plugin, keyword, token));
++    }
++  }
++
++  Future<void> _querySource(
++    Plugin plugin,
++    String keyword,
++    RuleCancelToken token,
++  ) async {
++    var status = PluginSearchStatus.success;
++    var items = <SearchItem>[];
++    try {
++      final response = await plugin.queryBangumi(
++        keyword,
++        shouldRethrow: true,
++        cancelToken: token,
++      );
++      final seen = <String>{};
++      items = response.data.where((item) => seen.add(item.src)).toList();
++      if (items.isEmpty) status = PluginSearchStatus.noResult;
++    } on NoResultException {
++      status = PluginSearchStatus.noResult;
++    } on CaptchaRequiredException {
++      status = PluginSearchStatus.captcha;
++    } catch (error) {
++      if (token.isCancelled) return;
++      status = PluginSearchStatus.error;
++      KazumiLogger().w('Media search failed for ${plugin.name}', error: error);
++    }
++    if (!mounted || token.isCancelled) return;
++    setState(() => _sources[plugin] = (status: status, items: items));
++  }
++
++  Future<void> _openResult(Plugin plugin, SearchItem item) async {
++    if (dialogs.isRunning) return;
++    await dialogs.run((task) async {
++      final token = RuleCancelToken();
++      final roads = await task.loading(
++        message: '正在获取播放列表',
++        barrierDismissible: isDesktop(),
++        onCancel: token.cancel,
++        action: () => plugin.queryChapterRoads(item.src, cancelToken: token),
++      );
++      if (roads.isEmpty) throw ChapterErrorException(plugin.name);
++      task.withContext(
++        (context) => context.pushNamed(
++          '/video/',
++          arguments: OnlineVideoPlaybackArgs.fromMediaSearch(
++            plugin: plugin,
++            title: item.name,
++            src: item.src,
++            roads: roads,
++          ),
++        ),
++      );
++    }, errorMessage: '未能获取播放列表，请试试其他来源');
++  }
++
++  String _sourceStatus(PluginSearchStatus status, int count) =>
++      switch (status) {
++        PluginSearchStatus.pending => '检索中…',
++        PluginSearchStatus.success => '$count 个结果',
++        PluginSearchStatus.noResult => '无匹配结果',
++        PluginSearchStatus.error => '检索失败，可重新搜索',
++        PluginSearchStatus.captcha => '来源要求验证',
++      };
++
++  @override
++  Widget build(BuildContext context) {
++    final firstResultSource = _sources.entries
++        .where((entry) => entry.value.items.isNotEmpty)
++        .firstOrNull
++        ?.key;
++    return Scaffold(
++      appBar: const SysAppBar(title: Text('影视搜索')),
++      body: SafeArea(
++        top: false,
++        child: Center(
++          child: ConstrainedBox(
++            constraints: const BoxConstraints(maxWidth: 760),
++            child: Padding(
++              padding: const EdgeInsets.symmetric(horizontal: 20),
++              child: Column(
++                crossAxisAlignment: CrossAxisAlignment.stretch,
++                children: [
++                  Padding(
++                    padding: const EdgeInsets.symmetric(vertical: 12),
++                    child: SearchBar(
++                      controller: _input,
++                      hintText: '搜索电视剧、电影或综艺',
++                      textInputAction: TextInputAction.search,
++                      onSubmitted: _submit,
++                      leading: IconButton(
++                        tooltip: '搜索',
++                        onPressed: () => _submit(_input.text),
++                        icon: const Icon(Icons.search_rounded),
++                      ),
++                    ),
++                  ),
++                  if (_submitted && _sources.isEmpty)
++                    Padding(
++                      padding: const EdgeInsets.only(top: 24),
++                      child: Column(
++                        children: [
++                          const Text('请先导入支持 API 搜索的点播规则'),
++                          TextButton(
++                            onPressed: () async {
++                              await context.pushNamed('/settings/plugin/');
++                              if (mounted) _submit(_input.text);
++                            },
++                            child: const Text('规则管理'),
++                          ),
++                        ],
++                      ),
++                    )
++                  else
++                    Expanded(
++                      child: ListView(
++                        keyboardDismissBehavior:
++                            ScrollViewKeyboardDismissBehavior.onDrag,
++                        children: [
++                          for (final entry in _sources.entries)
++                            if (entry.value.items.isEmpty)
++                              ListTile(
++                                title: Text(entry.key.name),
++                                subtitle: Text(
++                                  _sourceStatus(entry.value.status, 0),
++                                ),
++                                trailing:
++                                    entry.value.status ==
++                                        PluginSearchStatus.pending
++                                    ? const LoadingIndicator(size: 20)
++                                    : null,
++                              )
++                            else
++                              ExpansionTile(
++                                key: ObjectKey(entry.key),
++                                title: Text(entry.key.name),
++                                subtitle: Text(
++                                  _sourceStatus(
++                                    entry.value.status,
++                                    entry.value.items.length,
++                                  ),
++                                ),
++                                initiallyExpanded:
++                                    entry.key == firstResultSource,
++                                children: [
++                                  for (final item in entry.value.items)
++                                    ListTile(
++                                      title: Text(item.name),
++                                      trailing: const Icon(
++                                        Icons.play_arrow_rounded,
++                                      ),
++                                      onTap: () => _openResult(entry.key, item),
++                                    ),
++                                ],
++                              ),
++                        ],
++                      ),
++                    ),
++                ],
++              ),
++            ),
++          ),
++        ),
++      ),
++    );
++  }
++}
+diff --git a/lib/pages/search/search_module.dart b/lib/pages/search/search_module.dart
+index 67c7c23..7dd99ad 100644
+--- a/lib/pages/search/search_module.dart
++++ b/lib/pages/search/search_module.dart
+@@ -1,7 +1,9 @@
+ import 'package:flutter_modular/flutter_modular.dart';
+ import 'package:kazumi/pages/search/image_search_page.dart';
++import 'package:kazumi/pages/search/media_search_page.dart';
+ import 'package:kazumi/pages/search/search_controller.dart';
+ import 'package:kazumi/pages/search/search_page.dart';
++import 'package:kazumi/plugins/plugins_controller.dart';
+ import 'package:kazumi/utils/search_parser.dart';
+ 
+ void _provideSearchController(Scoped scoped) {
+@@ -27,6 +29,13 @@ final searchModule = createModule(
+           controller: context.read<SearchPageController>(),
+         ),
+       )
++      ..route(
++        '/media',
++        child: (context, state) => MediaSearchPage(
++          pluginsController: inject<PluginsController>(),
++          initialQuery: state.uri.queryParameters['query'] ?? '',
++        ),
++      )
+       ..route(
+         '/:tag',
+         provide: _provideSearchController,
+diff --git a/lib/pages/search/search_page.dart b/lib/pages/search/search_page.dart
+index 61693d8..01458f7 100644
+--- a/lib/pages/search/search_page.dart
++++ b/lib/pages/search/search_page.dart
+@@ -370,8 +370,23 @@ class _SearchPageState extends State<SearchPage> {
+   @override
+   Widget build(BuildContext context) {
+     return Scaffold(
+-      appBar: const SysAppBar(
+-          backgroundColor: Colors.transparent, title: Text('番剧搜索')),
++      appBar: SysAppBar(
++        backgroundColor: Colors.transparent,
++        title: const Text('番剧搜索'),
++        actions: [
++          TextButton(
++            onPressed: () {
++              _inputFocus.unfocus();
++              final target = Uri(
++                path: '/search/media',
++                queryParameters: {'query': _input.text.trim()},
++              );
++              context.pushNamed(target.toString());
++            },
++            child: const Text('影视搜索'),
++          ),
++        ],
++      ),
+       body: SafeArea(
+           top: false,
+           child: LayoutBuilder(builder: (context, constraints) {
+diff --git a/lib/pages/video/player_content_tabs.dart b/lib/pages/video/player_content_tabs.dart
+index 636958b..a9a0982 100644
+--- a/lib/pages/video/player_content_tabs.dart
++++ b/lib/pages/video/player_content_tabs.dart
+@@ -37,7 +37,7 @@ class PlayerContentTabs extends StatelessWidget {
+                 Expanded(
+                   child: ConnectedTabs(
+                     controller: controller,
+-                    labels: const ['选集', '评论'],
++                    labels: ['选集', if (controller.length > 1) '评论'],
+                     onSelected: (index) {
+                       if (index == 0) onEpisodesSelected();
+                     },
+diff --git a/lib/pages/video/video_controller.dart b/lib/pages/video/video_controller.dart
+index 08b310b..bc15336 100644
+--- a/lib/pages/video/video_controller.dart
++++ b/lib/pages/video/video_controller.dart
+@@ -2,6 +2,7 @@ import 'dart:async';
+ import 'package:flutter_modular/flutter_modular.dart';
+ import 'package:kazumi/modules/roads/road_module.dart';
+ import 'package:kazumi/pages/video/video_playback_args.dart';
++import 'package:kazumi/plugins/api_rule_config.dart';
+ import 'package:kazumi/plugins/plugins.dart';
+ import 'package:kazumi/pages/history/history_controller.dart';
+ import 'package:kazumi/pages/player/player_controller.dart';
+@@ -11,6 +12,7 @@ import 'package:kazumi/modules/history/history_module.dart';
+ import 'package:kazumi/repositories/download_repository.dart';
+ import 'package:kazumi/services/download/download_manager.dart';
+ import 'package:kazumi/services/video_source/services.dart';
++import 'package:kazumi/services/video_source/video_source_format.dart';
+ import 'package:kazumi/bean/dialog/dialog_helper.dart';
+ import 'package:mobx/mobx.dart';
+ import 'package:kazumi/services/logging/logger.dart';
+@@ -272,6 +274,17 @@ abstract class _VideoPageController with Store implements Disposable {
+     return (listIndex: index + 1, roadIndex: roadIndex);
+   }
+ 
++  /// Start with a direct media line when one is available for a source-only title.
++  int get initialOnlineRoad {
++    if (bangumiItem.hasBangumiSubject) return 0;
++    for (final (index, road) in roadList.indexed) {
++      if (road.data.isEmpty) continue;
++      final url = normalizeEpisodeUrl(currentPlugin.baseUrl, road.data.first);
++      if (_directMediaFormat(url) != null) return index;
++    }
++    return 0;
++  }
++
+   int getHistoryOffsetFor(PlaybackHistoryIdentity identity) {
+     final playResume = GStorage.getSetting(SettingsKeys.playResume);
+     if (playResume != true) {
+@@ -464,7 +477,7 @@ abstract class _VideoPageController with Store implements Disposable {
+       resolvedEpisode.pageUrl,
+     );
+ 
+-    await _resolveWithVideoSourceService(
++    await _playOnlineEpisode(
+       urlItem,
+       offset,
+       resolvedEpisode: resolvedEpisode,
+@@ -543,6 +556,7 @@ abstract class _VideoPageController with Store implements Disposable {
+     PlaybackInitParams params,
+     AsyncSession session,
+   ) async {
++    if (!bangumiItem.hasBangumiSubject) return;
+     final danmakuSession = _danmakuSessions.begin();
+     playerController.danmaku.beginDanmakuLoad();
+     try {
+@@ -586,28 +600,23 @@ abstract class _VideoPageController with Store implements Disposable {
+     return downloadManager.getLocalVideoPath(episode);
+   }
+ 
+-  Future<void> _resolveWithVideoSourceService(
++  Future<void> _playOnlineEpisode(
+     String url,
+     int offset, {
+     required EpisodeRef resolvedEpisode,
+     required AsyncSession session,
+     required PlayerController playerController,
+   }) async {
+-    _videoSourceService ??= WebViewVideoSourceService();
+-
+-    await _logSubscription?.cancel();
+-    _logSubscription = _videoSourceService!.onLog.listen((log) {
+-      if (!_logStreamController.isClosed) {
+-        _logStreamController.add(log);
+-      }
+-    });
+-
+     try {
+-      final source = await _videoSourceService!.resolve(
+-        url,
+-        useLegacyParser: currentPlugin.useLegacyParser,
+-        offset: offset,
+-      );
++      final format = _directMediaFormat(url);
++      final source = format == null
++          ? await _resolveEpisodePage(url, offset)
++          : VideoSource(
++              url: url,
++              offset: offset,
++              type: VideoSourceType.online,
++              format: format,
++            );
+ 
+       if (session.isStale) {
+         return;
+@@ -672,6 +681,37 @@ abstract class _VideoPageController with Store implements Disposable {
+     }
+   }
+ 
++  VideoSourceFormat? _directMediaFormat(String url) {
++    if (bangumiItem.hasBangumiSubject ||
++        currentPlugin.chapterMode != RuleMode.api) {
++      return null;
++    }
++    final uri = Uri.tryParse(url);
++    if (uri == null ||
++        uri.host.isEmpty ||
++        (uri.scheme != 'https' && uri.scheme != 'http')) {
++      return null;
++    }
++    final path = uri.path.toLowerCase();
++    if (path.endsWith('.m3u8')) return VideoSourceFormat.hls;
++    if (path.endsWith('.mp4')) return VideoSourceFormat.auto;
++    return null;
++  }
++
++  Future<VideoSource> _resolveEpisodePage(String url, int offset) async {
++    final service = _videoSourceService ??= WebViewVideoSourceService();
++    _logSubscription ??= service.onLog.listen((log) {
++      if (!_logStreamController.isClosed) {
++        _logStreamController.add(log);
++      }
++    });
++    return service.resolve(
++      url,
++      useLegacyParser: currentPlugin.useLegacyParser,
++      offset: offset,
++    );
++  }
++
+   void _resetEpisodeComments() {
+     _commentSessions.cancel();
+     episodeInfo.reset();
+diff --git a/lib/pages/video/video_page.dart b/lib/pages/video/video_page.dart
+index aa774e7..fe8c9f9 100644
+--- a/lib/pages/video/video_page.dart
++++ b/lib/pages/video/video_page.dart
+@@ -87,7 +87,10 @@ class _VideoPageState extends State<VideoPage>
+     videoPageController.applyPlaybackArgs(widget.args);
+     windowManager.addListener(this);
+ 
+-    tabController = TabController(length: 2, vsync: this);
++    tabController = TabController(
++      length: videoPageController.bangumiItem.hasBangumiSubject ? 2 : 1,
++      vsync: this,
++    );
+ 
+     playResume = GStorage.getSetting(SettingsKeys.playResume);
+     disableAnimations =
+@@ -167,6 +170,10 @@ class _VideoPageState extends State<VideoPage>
+ 
+   void _initOnlineMode() {
+     videoPageController.historyOffset = 0;
++    final initialRoad = videoPageController.initialOnlineRoad;
++    if (initialRoad != 0) {
++      videoPageController.resetEpisodeState(episode: 1, road: initialRoad);
++    }
+ 
+     var progress = historyController.lastWatching(
+         videoPageController.bangumiItem,
+@@ -558,11 +565,12 @@ class _VideoPageState extends State<VideoPage>
+               controller: tabController,
+               children: [
+                 episodePanel,
+-                EpisodeCommentsSheet(
+-                  episode: episodeNum,
+-                  selection: videoPageController.selectedEpisode,
+-                  videoPageController: videoPageController,
+-                ),
++                if (videoPageController.bangumiItem.hasBangumiSubject)
++                  EpisodeCommentsSheet(
++                    episode: episodeNum,
++                    selection: videoPageController.selectedEpisode,
++                    videoPageController: videoPageController,
++                  ),
+               ],
+             ),
+           ),
+diff --git a/lib/pages/video/video_playback_args.dart b/lib/pages/video/video_playback_args.dart
+index d28b9f1..d7fa3df 100644
+--- a/lib/pages/video/video_playback_args.dart
++++ b/lib/pages/video/video_playback_args.dart
+@@ -1,3 +1,6 @@
++import 'dart:convert';
++
++import 'package:crypto/crypto.dart';
+ import 'package:kazumi/modules/bangumi/bangumi_item.dart';
+ import 'package:kazumi/modules/download/download_module.dart';
+ import 'package:kazumi/modules/roads/road_module.dart';
+@@ -21,6 +24,41 @@ class OnlineVideoPlaybackArgs extends VideoPlaybackArgs {
+     required this.roads,
+   });
+ 
++  factory OnlineVideoPlaybackArgs.fromMediaSearch({
++    required Plugin plugin,
++    required String title,
++    required String src,
++    required List<Road> roads,
++  }) {
++    // Preserve the existing player and history model with a stable local ID
++    // that cannot be confused with a Bangumi subject ID.
++    final digest = sha256.convert(utf8.encode(jsonEncode([plugin.name, src])));
++    final id = -1 - int.parse(digest.toString().substring(0, 12), radix: 16);
++    return OnlineVideoPlaybackArgs(
++      bangumiItem: BangumiItem(
++        id: id,
++        type: 6,
++        name: title,
++        nameCn: title,
++        summary: '',
++        airDate: '',
++        airWeekday: 0,
++        rank: 0,
++        images: {},
++        tags: [],
++        alias: [],
++        ratingScore: 0,
++        votes: 0,
++        votesCount: [],
++        info: '',
++      ),
++      plugin: plugin,
++      title: title,
++      src: src,
++      roads: roads,
++    );
++  }
++
+   final Plugin plugin;
+   final String title;
+   final String src;
+diff --git a/test/media_search_test.dart b/test/media_search_test.dart
+new file mode 100644
+index 0000000..632c556
+--- /dev/null
++++ b/test/media_search_test.dart
+@@ -0,0 +1,220 @@
++import 'dart:async';
++import 'dart:io';
++
++import 'package:flutter/material.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:flutter_modular/flutter_modular.dart';
++import 'package:hive_ce/hive.dart';
++import 'package:kazumi/bean/dialog/dialog_helper.dart';
++import 'package:kazumi/modules/roads/road_module.dart';
++import 'package:kazumi/navigation.dart';
++import 'package:kazumi/modules/search/plugin_search_module.dart';
++import 'package:kazumi/pages/search/media_search_page.dart';
++import 'package:kazumi/pages/search/search_module.dart';
++import 'package:kazumi/pages/video/video_playback_args.dart';
++import 'package:kazumi/plugins/plugins.dart';
++import 'package:kazumi/plugins/plugins_controller.dart';
++import 'package:kazumi/services/plugin/rule_engine_models.dart';
++import 'package:kazumi/services/storage/storage.dart';
++import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
++
++void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++  final originalPaths = PathProviderPlatform.instance;
++  late Directory directory;
++
++  setUpAll(() async {
++    directory = await Directory.systemTemp.createTemp('kazumi_media_search_');
++    PathProviderPlatform.instance = _TestPaths(directory.path);
++    Hive.init(directory.path);
++    await GStorage.init();
++  });
++
++  tearDownAll(() async {
++    await Hive.close();
++    PathProviderPlatform.instance = originalPaths;
++    await directory.delete(recursive: true);
++  });
++
++  testWidgets('searches API sources directly and discards stale results', (
++    tester,
++  ) async {
++    final apiSource = _SearchPlugin('点播源', usesApiSearch: true);
++    final animeSource = _SearchPlugin('网页规则', usesApiSearch: false);
++    final controller = PluginsController()
++      ..pluginList.addAll([apiSource, animeSource]);
++
++    await tester.pumpWidget(
++      MaterialApp(
++        home: MediaSearchPage(
++          pluginsController: controller,
++          initialQuery: '电视剧',
++        ),
++      ),
++    );
++    await tester.pump();
++    expect(apiSource.requests.keys, ['电视剧']);
++    expect(animeSource.requests, isEmpty);
++
++    await tester.enterText(find.byType(TextField), '综艺');
++    await tester.testTextInput.receiveAction(TextInputAction.search);
++    await tester.pump();
++
++    apiSource.complete('综艺', '综艺节目');
++    await tester.pumpAndSettle();
++    expect(find.text('综艺节目'), findsOneWidget);
++
++    apiSource.complete('电视剧', '过期电视剧结果');
++    await tester.pumpAndSettle();
++    expect(find.text('过期电视剧结果'), findsNothing);
++  });
++
++  testWidgets('the media route opens the selected result with its episodes', (
++    tester,
++  ) async {
++    final apiSource = _SearchPlugin('点播源', usesApiSearch: true);
++    final controller = PluginsController()..pluginList.add(apiSource);
++    OnlineVideoPlaybackArgs? opened;
++    final module = createModule(
++      register: (routes) {
++        routes
++          ..addSingleton<PluginsController>(() => controller)
++          ..route(
++            '/',
++            child: (context, state) => Scaffold(
++              body: TextButton(
++                onPressed: () => context.pushNamed('/search/media?query=show'),
++                child: const Text('打开影视搜索'),
++              ),
++            ),
++          )
++          ..module(searchModule)
++          ..module(
++            createModule(
++              path: '/video',
++              register: (video) {
++                video.route(
++                  '/',
++                  child: (context, state) {
++                    opened = state.arguments as OnlineVideoPlaybackArgs;
++                    return const Scaffold(body: Text('播放器'));
++                  },
++                );
++              },
++            ),
++          );
++      },
++    );
++
++    await tester.pumpWidget(
++      ModularApp(
++        module: module,
++        navigatorKey: rootNavigatorKey,
++        navigatorObservers: [KazumiDialog.observer],
++        child: Builder(
++          builder: (context) => MaterialApp.router(
++            routerConfig: ModularApp.routerConfigOf(context),
++          ),
++        ),
++      ),
++    );
++    await tester.pumpAndSettle();
++    await tester.tap(find.text('打开影视搜索'));
++    await tester.pump();
++    await tester.pump(const Duration(milliseconds: 400));
++
++    apiSource.complete('show', '电视剧');
++    await tester.pumpAndSettle();
++    await tester.tap(find.text('电视剧'));
++    await tester.pumpAndSettle();
++
++    expect(find.text('播放器'), findsOneWidget);
++    expect(opened?.title, '电视剧');
++    expect(opened?.bangumiItem.hasBangumiSubject, isFalse);
++    expect(opened?.roads.single.identifier, ['第 1 集']);
++    expect(apiSource.requestedChapters, ['show']);
++  });
++
++  test('source history identity is stable and distinct from Bangumi IDs', () {
++    final firstSource = _SearchPlugin('来源一', usesApiSearch: true);
++    final secondSource = _SearchPlugin('来源二', usesApiSearch: true);
++
++    BangumiIdentity identity(Plugin plugin, String title, String id) {
++      final args = OnlineVideoPlaybackArgs.fromMediaSearch(
++        plugin: plugin,
++        title: title,
++        src: id,
++        roads: [],
++      );
++      final item = args.bangumiItem;
++      return (id: item.id, hasBangumiSubject: item.hasBangumiSubject);
++    }
++
++    final first = identity(firstSource, '电视剧', '123');
++    expect(first.hasBangumiSubject, isFalse);
++    expect(first.id, lessThan(0));
++    expect(identity(firstSource, '电视剧新版标题', '123'), first);
++    expect(identity(firstSource, '同名电视剧', '124'), isNot(first));
++    expect(identity(secondSource, '电视剧', '123'), isNot(first));
++  });
++}
++
++typedef BangumiIdentity = ({int id, bool hasBangumiSubject});
++
++class _SearchPlugin implements Plugin {
++  _SearchPlugin(this.name, {required this.usesApiSearch});
++
++  @override
++  final String name;
++
++  @override
++  final bool usesApiSearch;
++
++  final requests = <String, Completer<PluginSearchResponse>>{};
++  final requestedChapters = <String>[];
++
++  @override
++  Future<List<Road>> queryChapterRoads(
++    String source, {
++    RuleCancelToken? cancelToken,
++  }) async {
++    requestedChapters.add(source);
++    return [
++      Road(
++        name: '线路一',
++        data: ['https://example.test/1.m3u8'],
++        identifier: ['第 1 集'],
++      ),
++    ];
++  }
++
++  @override
++  Future<PluginSearchResponse> queryBangumi(
++    String keyword, {
++    bool shouldRethrow = false,
++    RuleCancelToken? cancelToken,
++  }) {
++    return (requests[keyword] = Completer<PluginSearchResponse>()).future;
++  }
++
++  void complete(String keyword, String title) {
++    requests[keyword]!.complete(
++      PluginSearchResponse(
++        pluginName: name,
++        data: [SearchItem(name: title, src: keyword)],
++      ),
++    );
++  }
++
++  @override
++  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
++}
++
++class _TestPaths extends PathProviderPlatform {
++  _TestPaths(this.path);
++
++  final String path;
++
++  @override
++  Future<String?> getApplicationSupportPath() async => path;
++}

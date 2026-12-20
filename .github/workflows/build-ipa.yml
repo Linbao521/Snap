@@ -1,51 +1,51 @@
-name: Build unsigned iPhone IPA
+name: Build Kazumi iOS
+
 on:
   workflow_dispatch:
+
 permissions:
   contents: read
+
 jobs:
   build:
-    runs-on: macos-latest
-    timeout-minutes: 25
+    runs-on: macos-26
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: Toolchain
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2.16.0
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+      - name: Fetch Kazumi and apply the media search patch
         run: |
-          xcodebuild -version
-          brew install xcodegen
-      - name: Test stitching engine
-        run: zsh Tools/StitchTest/run.sh
-      - name: Generate project
-        run: xcodegen generate
-      - name: Build iPhone app without signing
+          git init Kazumi
+          git -C Kazumi fetch --depth=1 https://github.com/Predidit/Kazumi.git 72fed60bf3efe157d805804e6e08bc5727c1ca59
+          git -C Kazumi checkout --detach FETCH_HEAD
+          git -C Kazumi apply --check ../kazumi-media-search.patch
+          git -C Kazumi apply ../kazumi-media-search.patch
+      - name: Build for iPhone
+        working-directory: Kazumi
         run: |
-          set -o pipefail
-          xcodebuild -project Snap.xcodeproj -scheme Snap -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= MARKETING_VERSION=1.0.0 CURRENT_PROJECT_VERSION=1 build 2>&1 | tee build.log
+          command -v cmake >/dev/null || brew install cmake
+          command -v ninja >/dev/null || brew install ninja
+          command -v pod >/dev/null || brew install cocoapods
+          flutter pub get
+          flutter build ios --release --no-codesign
       - name: Package and verify IPA
+        working-directory: Kazumi
         run: |
-          set -euo pipefail
-          APP=build/Build/Products/Release-iphoneos/Snap.app
-          test -d "$APP"
-          plutil -lint "$APP/Info.plist"
-          lipo -archs "$APP/Snap" | grep -w arm64
-          mkdir -p package/Payload output
-          ditto "$APP" package/Payload/Snap.app
-          cd package
-          ditto -c -k --keepParent Payload ../output/Snap-1.0.0-unsigned.ipa
-          cd ..
-          unzip -t output/Snap-1.0.0-unsigned.ipa
-          git rev-parse HEAD > output/SOURCE_COMMIT.txt
-          printf '%s\n' 'Unsigned device IPA. Requires local signing before installation. iOS 17+. Build has not been tested on a physical iPhone.' > output/INSTALL.txt
-          cd output
-          shasum -a 256 Snap-1.0.0-unsigned.ipa > SHA256SUMS.txt
+          mkdir Payload
+          ditto build/ios/iphoneos/Runner.app Payload/Runner.app
+          find Payload/Runner.app/Frameworks -type d -name '*.framework' -exec codesign --force --sign - --preserve-metadata=identifier,entitlements {} \;
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Payload/Runner.app/Info.plist
+          lipo -verify_arch arm64 Payload/Runner.app/Runner
+          zip -q -r --symlinks Kazumi-Media-Search-unsigned.ipa Payload
+          unzip -tq Kazumi-Media-Search-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: Snap-iPhone-unsigned-IPA
-          path: output/
-          retention-days: 30
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: build-log
-          path: build.log
-          if-no-files-found: ignore
+          name: Kazumi-Media-Search-iOS
+          path: Kazumi/Kazumi-Media-Search-unsigned.ipa
+          if-no-files-found: error
+          compression-level: 0
