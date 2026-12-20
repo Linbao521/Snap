@@ -40,8 +40,8 @@ jobs:
           ditto build/ios/iphoneos/Runner.app Payload/Runner.app
           find Payload/Runner.app/Frameworks -type d -name '*.framework' -exec codesign --force --sign - --preserve-metadata=identifier,entitlements {} \;
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Payload/Runner.app/Info.plist
-          lipo -verify_arch arm64 Payload/Runner.app/Runner
-          zip -q -r --symlinks Kazumi-Media-Search-unsigned.ipa Payload
+          lipo -archs Payload/Runner.app/Runner | grep -w arm64
+          ditto -c -k --keepParent Payload Kazumi-Media-Search-unsigned.ipa
           unzip -tq Kazumi-Media-Search-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
