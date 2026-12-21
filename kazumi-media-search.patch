@@ -1914,7 +1914,7 @@ index 61693d8..27b9502 100644
                            SliverToBoxAdapter(child: _header()),
                            SliverToBoxAdapter(child: _discovery()),
 diff --git a/lib/pages/settings/player_settings.dart b/lib/pages/settings/player_settings.dart
-index 322325e..4bb8ed6 100644
+index 322325e..73eb4b0 100644
 --- a/lib/pages/settings/player_settings.dart
 +++ b/lib/pages/settings/player_settings.dart
 @@ -10,6 +10,8 @@ import 'package:kazumi/pages/settings/low_memory_mode_settings.dart';
@@ -2001,7 +2001,7 @@ index 322325e..4bb8ed6 100644
    String formatPlayerControllerLayerDisappearSeconds(double seconds) {
      if (seconds == seconds.roundToDouble()) {
        return '${seconds.toInt()} 秒';
-@@ -245,6 +301,46 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
+@@ -245,6 +301,48 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
        title: const Text('播放设置'),
        body: SettingsList(
          sections: [
@@ -2039,7 +2039,9 @@ index 322325e..4bb8ed6 100644
 +              ),
 +              SettingsTile(
 +                title: const Text('清空 HLS 片段缓存'),
-+                description: const Text('缓存上限 256 MB'),
++                description: const Text(
++                  '缓存上限 ${HlsSegmentCache.maxSizeInMiB} MB',
++                ),
 +                leading: Icons.delete_outline_rounded,
 +                onPressed: (_) => _clearHlsCache(),
 +              ),
@@ -2048,7 +2050,7 @@ index 322325e..4bb8ed6 100644
            SettingsSection(
              title: Text('解码与渲染'),
              tiles: [
-@@ -365,7 +461,7 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
+@@ -365,7 +463,7 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
                    setState(() {});
                  },
                  title: Text('广告过滤'),
@@ -2681,10 +2683,10 @@ index 0000000..205b80e
 +}
 diff --git a/lib/services/player/hls_segment_cache.dart b/lib/services/player/hls_segment_cache.dart
 new file mode 100644
-index 0000000..d7c1a50
+index 0000000..91bfa1c
 --- /dev/null
 +++ b/lib/services/player/hls_segment_cache.dart
-@@ -0,0 +1,476 @@
+@@ -0,0 +1,477 @@
 +import 'dart:async';
 +import 'dart:convert';
 +import 'dart:io';
@@ -2705,7 +2707,8 @@ index 0000000..d7c1a50
 +    return Directory(path.join(directory.path, 'hls-vod-fragments-v1'));
 +  });
 +
-+  static const maxBytes = 256 * 1024 * 1024;
++  static const maxSizeInMiB = 512;
++  static const maxBytes = maxSizeInMiB * 1024 * 1024;
 +  static const maxFragmentBytes = 8 * 1024 * 1024;
 +  static const lifetime = Duration(hours: 24);
 +
