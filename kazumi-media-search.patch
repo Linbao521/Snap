@@ -280,6 +280,208 @@ index 2d873b2..79b70f0 100644
            KazumiMenuItem(
              destructive: true,
              onPressed: onDelete,
+diff --git a/lib/pages/info/source_sheet.dart b/lib/pages/info/source_sheet.dart
+index 999676d..a50a56d 100644
+--- a/lib/pages/info/source_sheet.dart
++++ b/lib/pages/info/source_sheet.dart
+@@ -139,6 +139,7 @@ class _SourceSheetState extends State<SourceSheet> with KazumiDialogOwner {
+               title: searchItem.name,
+               src: searchItem.src,
+               roads: roads,
++              alternatives: _fallbackSources(name, searchItem),
+             ),
+           ));
+     }, onError: (error, stackTrace) {
+@@ -147,6 +148,27 @@ class _SourceSheetState extends State<SourceSheet> with KazumiDialogOwner {
+     });
+   }
+ 
++  List<OnlinePlaybackSource> _fallbackSources(String name, SearchItem selected) {
++    final title = selected.name.trim().toLowerCase();
++    if (title.isEmpty) return const [];
++    final installed = {
++      for (final plugin in _pluginsController.pluginList) plugin.name: plugin,
++    };
++    final alternatives = <OnlinePlaybackSource>[];
++    for (final response in widget.infoController.pluginSearchResponseList) {
++      final plugin = installed[response.pluginName];
++      if (plugin == null || plugin.name == name) continue;
++      final matches = response.data.where((item) =>
++          item.name.trim().toLowerCase() == title &&
++          item.season.trim() == selected.season.trim() &&
++          (item.year.isEmpty || selected.year.isEmpty || item.year == selected.year));
++      if (matches.length != 1) continue;
++      final item = matches.single;
++      alternatives.add(OnlinePlaybackSource(plugin, item.name, item.src));
++    }
++    return alternatives;
++  }
++
+   void _showAliasPicker(String pluginName) {
+     if (widget.infoController.bangumiItem.alias.isEmpty) {
+       KazumiDialog.showToast(message: '无可用别名，试试修改检索关键词');
+diff --git a/lib/pages/player/controller/player_models.dart b/lib/pages/player/controller/player_models.dart
+index 0f4f506..3eb03cc 100644
+--- a/lib/pages/player/controller/player_models.dart
++++ b/lib/pages/player/controller/player_models.dart
+@@ -5,6 +5,7 @@ class PlaybackInitParams {
+   final int offset;
+   final bool isLocalPlayback;
+   final VideoSourceFormat videoSourceFormat;
++  final bool playOnOpen;
+   final int bangumiId;
+   final String pluginName;
+   final int episode;
+@@ -35,6 +36,7 @@ class PlaybackInitParams {
+     required this.referer,
+     required this.currentRoad,
+     this.videoSourceFormat = VideoSourceFormat.auto,
++    this.playOnOpen = false,
+     this.pageUrl = '',
+     this.sortNumber,
+     this.coverUrl,
+diff --git a/lib/pages/player/controller/player_playback_controller.dart b/lib/pages/player/controller/player_playback_controller.dart
+index 272a009..aaf368b 100644
+--- a/lib/pages/player/controller/player_playback_controller.dart
++++ b/lib/pages/player/controller/player_playback_controller.dart
+@@ -13,11 +13,11 @@ import 'package:kazumi/utils/constants.dart';
+ import 'package:kazumi/services/logging/logger.dart';
+ import 'package:kazumi/services/network/proxy_utils.dart';
+ import 'package:kazumi/services/network/system_proxy_service.dart';
++import 'package:kazumi/services/player/hls_segment_cache.dart';
+ import 'package:kazumi/services/player/playback_cache_policy.dart';
+ import 'package:kazumi/services/player/player_error_mapper.dart';
+ import 'package:kazumi/services/storage/storage.dart';
+ import 'package:kazumi/services/video_source/video_source_format.dart';
+-import 'package:kazumi/utils/async_serial_queue.dart';
+ import 'package:media_kit/media_kit.dart';
+ import 'package:media_kit_video/media_kit_video.dart';
+ import 'package:mobx/mobx.dart';
+@@ -34,6 +34,7 @@ final class _OwnedPlayer {
+   _OwnedPlayer(this.player);
+ 
+   final Player player;
++  HlsCachePlayback? hlsCache;
+   Future<void>? _disposeFuture;
+ 
+   Future<void> dispose() {
+@@ -41,6 +42,9 @@ final class _OwnedPlayer {
+   }
+ 
+   Future<void> _dispose() async {
++    try {
++      await hlsCache?.close();
++    } catch (_) {}
+     try {
+       await player.dispose();
+     } catch (error, stackTrace) {
+@@ -71,6 +75,7 @@ abstract class _PlayerPlaybackController with Store {
+   late final PlaybackCachePolicy cachePolicy = PlaybackCachePolicy(
+     isLocalPlayback: isLocalPlayback,
+     currentPlayer: () => mediaPlayer,
++    isSuspended: () => _prefetchSuspendWanted,
+   );
+ 
+   _OwnedPlayer? _ownedPlayer;
+@@ -83,7 +88,6 @@ abstract class _PlayerPlaybackController with Store {
+   // Positions of whichever player is current.
+   Stream<Duration> get positionStream => _positions.stream;
+ 
+-  final AsyncSerialQueue _prefetchWrites = AsyncSerialQueue();
+   bool _prefetchSuspendWanted = false;
+ 
+   bool hAenable = true;
+@@ -243,34 +247,14 @@ abstract class _PlayerPlaybackController with Store {
+   /// demuxer then burns through ffmpeg's reconnect/segment retries and marks
+   /// the stream EOF, leaving playback permanently stuck once foregrounded.
+   /// Suspending zeroes the readahead window so no new requests are issued
+-  /// while buffered data stays available; restore values are mpv defaults,
+-  /// which media_kit leaves untouched. Writes are serialized and apply the
+-  /// latest requested state, so rapid lifecycle flips cannot reorder.
++  /// while buffered data stays available. The cache policy restores the
++  /// current network and memory limits on resume.
+   Future<void> setPrefetchSuspended(bool suspended) async {
+     if (!Platform.isAndroid) {
+       return;
+     }
+     _prefetchSuspendWanted = suspended;
+-    await _prefetchWrites.run(() async {
+-      final wanted = _prefetchSuspendWanted;
+-      final player = mediaPlayer;
+-      if (player == null) {
+-        return;
+-      }
+-      try {
+-        final pp = player.platform as NativePlayer;
+-        await pp.setProperty('cache-secs', wanted ? '0' : '36000');
+-        if (!isCurrentPlayer(player)) {
+-          return;
+-        }
+-        await pp.setProperty('demuxer-readahead-secs', wanted ? '0' : '1');
+-      } catch (e) {
+-        KazumiLogger().w(
+-          'PlayerController: failed to ${wanted ? 'suspend' : 'resume'} demuxer prefetch',
+-          error: e,
+-        );
+-      }
+-    });
++    await cachePolicy.apply();
+   }
+ 
+   Future<Player?> createVideoController(
+@@ -279,6 +263,7 @@ abstract class _PlayerPlaybackController with Store {
+     required bool Function() canInstall,
+     int offset = 0,
+     VideoSourceFormat videoSourceFormat = VideoSourceFormat.auto,
++    bool playOnOpen = false,
+   }) async {
+     startOffset = offset;
+     superResolutionMode = SuperResolutionMode.fromStorageValue(
+@@ -288,7 +273,7 @@ abstract class _PlayerPlaybackController with Store {
+     androidEnableOpenSLES =
+         GStorage.getSetting(SettingsKeys.androidEnableOpenSLES);
+     hardwareDecoder = GStorage.getSetting(SettingsKeys.hardwareDecoder);
+-    autoPlay = GStorage.getSetting(SettingsKeys.autoPlay);
++    autoPlay = playOnOpen || GStorage.getSetting(SettingsKeys.autoPlay);
+     playerDebugMode = GStorage.getSetting(SettingsKeys.playerDebugMode);
+ 
+     if (!canInstall()) {
+@@ -459,7 +444,22 @@ abstract class _PlayerPlaybackController with Store {
+         }
+       }
+ 
+-      if (videoSourceFormat == VideoSourceFormat.hls) {
++      final originalUrl = videoUrl();
++      final isHls = videoSourceFormat == VideoSourceFormat.hls;
++      if (!isLocalPlayback() &&
++          !proxyEnable &&
++          !SystemProxyService.isActive &&
++          GStorage.getSetting(SettingsKeys.hlsSegmentCache) &&
++          HlsCachePlayback.shouldTry(originalUrl, isHls: isHls)) {
++        final cached = await HlsCachePlayback.open(originalUrl, headers: httpHeaders);
++        if (!isCurrentPlayer(player)) {
++          await cached?.close();
++          return await _discardIfNotCurrent(candidate);
++        }
++        candidate.hlsCache = cached;
++      }
++      final cached = candidate.hlsCache;
++      if (isHls || cached != null) {
+         await pp.setProperty('demuxer-lavf-format', 'hls');
+         if (!isCurrentPlayer(player)) {
+           return await _discardIfNotCurrent(candidate);
+@@ -467,8 +467,9 @@ abstract class _PlayerPlaybackController with Store {
+       }
+ 
+       await player.open(
+-        Media(videoUrl(),
+-            start: Duration(seconds: offset), httpHeaders: httpHeaders),
++        Media(cached?.url ?? originalUrl,
++            start: Duration(seconds: offset),
++            httpHeaders: cached == null ? httpHeaders : null),
+         play: autoPlay,
+       );
+       if (!isCurrentPlayer(player)) {
 diff --git a/lib/pages/player/playback_markers_dialog.dart b/lib/pages/player/playback_markers_dialog.dart
 new file mode 100644
 index 0000000..0784046
@@ -462,8 +664,20 @@ index 0000000..0784046
 +    ],
 +  );
 +}
+diff --git a/lib/pages/player/player_controller.dart b/lib/pages/player/player_controller.dart
+index 32c8a97..a0fb2ae 100644
+--- a/lib/pages/player/player_controller.dart
++++ b/lib/pages/player/player_controller.dart
+@@ -216,6 +216,7 @@ class PlayerController implements Disposable {
+         canInstall: () => initialization.isActive,
+         offset: params.offset,
+         videoSourceFormat: params.videoSourceFormat,
++        playOnOpen: params.playOnOpen,
+       );
+     } catch (e) {
+       if (initialization.isStale) {
 diff --git a/lib/pages/player/player_item.dart b/lib/pages/player/player_item.dart
-index 1acb1ce..1f50872 100644
+index 1acb1ce..5866721 100644
 --- a/lib/pages/player/player_item.dart
 +++ b/lib/pages/player/player_item.dart
 @@ -1,5 +1,8 @@
@@ -475,7 +689,15 @@ index 1acb1ce..1f50872 100644
  import 'package:kazumi/pages/player/player_item_panel.dart';
  import 'package:kazumi/pages/player/player_keyboard_shortcuts.dart';
  import 'package:kazumi/pages/player/controller/player_super_resolution.dart';
-@@ -80,6 +83,13 @@ class _PlayerItemState extends State<PlayerItem>
+@@ -35,6 +38,7 @@ import 'package:mobx/mobx.dart' as mobx;
+ import 'package:kazumi/pages/my/my_controller.dart';
+ import 'package:saver_gallery/saver_gallery.dart';
+ import 'package:kazumi/services/player/audio_controller.dart';
++import 'package:kazumi/services/player/buffering_watchdog.dart';
+ import 'package:kazumi/services/player/timed_shutdown_service.dart';
+ import 'package:kazumi/utils/device.dart';
+ import 'package:kazumi/services/platform/player_menu_service.dart';
+@@ -80,6 +84,13 @@ class _PlayerItemState extends State<PlayerItem>
    final HistoryController historyController = inject<HistoryController>();
    final MyController myController = inject<MyController>();
    AudioController get _audioController => playerController.audioController;
@@ -489,7 +711,17 @@ index 1acb1ce..1f50872 100644
    late final Map<String, PlayerShortcutAction> keyboardActions;
    late final Map<String, PlayerLongPressShortcutActions>
        keyboardLongPressActions;
-@@ -1111,9 +1121,177 @@ class _PlayerItemState extends State<PlayerItem>
+@@ -121,6 +132,9 @@ class _PlayerItemState extends State<PlayerItem>
+ 
+   Timer? hideTimer;
+   Timer? playerTimer;
++  final _bufferingWatchdog = BufferingWatchdog();
++  final _bufferingClock = Stopwatch()..start();
++  bool _switchingAfterStall = false;
+   Timer? mouseScrollerTimer;
+   Timer? _adjustmentHudHideTimer;
+   late final StreamSubscription<Duration> _danmakuPositionSubscription;
+@@ -1111,9 +1125,221 @@ class _PlayerItemState extends State<PlayerItem>
      }
    }
  
@@ -660,14 +892,58 @@ index 1acb1ce..1f50872 100644
 +    }
 +  }
 +
++  void _checkBuffering() {
++    final playback = playerController.playback;
++    final player = playback.mediaPlayer;
++    final position = playback.playerPosition;
++
++    bool stalled() =>
++        mounted &&
++        player != null &&
++        identical(playback.mediaPlayer, player) &&
++        !videoPageController.isOfflineMode &&
++        !videoPageController.loading &&
++        !playback.loading &&
++        !playback.playerCompleted &&
++        playback.playerPlaying &&
++        playback.playerBuffering &&
++        !playerController.syncplay.hasSession &&
++        !playerController.seeking.hasActiveInteractiveSeek &&
++        !_applyingMarker &&
++        WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused;
++
++    if (_switchingAfterStall) return;
++    final timeout = GStorage.getSetting(SettingsKeys.bufferingSwitchSeconds)
++        .clamp(minBufferingSwitchSeconds, maxBufferingSwitchSeconds);
++    if (!_bufferingWatchdog.reachedTimeout(
++      playback: player,
++      position: position,
++      stalled: GStorage.getSetting(SettingsKeys.autoSwitchOnBuffering) && stalled(),
++      now: _bufferingClock.elapsed,
++      timeout: Duration(seconds: timeout),
++    )) return;
++
++    _switchingAfterStall = true;
++    final offset = position == Duration.zero && playback.playerDuration == Duration.zero
++        ? playback.startOffset
++        : position.inSeconds;
++    unawaited(videoPageController.switchAfterStall(
++      offset: offset,
++      playerController: playerController,
++      stillStalled: () => stalled() &&
++          (playback.playerPosition - position).abs() <= BufferingWatchdog.progressTolerance,
++    ).whenComplete(() => _switchingAfterStall = false));
++  }
++
    Timer getPlayerTimer() {
      return Timer.periodic(const Duration(seconds: 1), (timer) {
        playerController.syncPlaybackState();
 +      _updatePlaybackMarkers();
++      _checkBuffering();
        unawaited(_updateAndroidPIPActions());
        _syncAudioServiceState();
        if (!playerController.panel.volumeSeeking) {
-@@ -1131,6 +1309,7 @@ class _PlayerItemState extends State<PlayerItem>
+@@ -1131,6 +1357,7 @@ class _PlayerItemState extends State<PlayerItem>
        final historyIdentity = videoPageController.currentHistoryIdentity;
        if (playerController.playback.playerPlaying &&
            !videoPageController.loading &&
@@ -675,7 +951,7 @@ index 1acb1ce..1f50872 100644
            historyIdentity != null &&
            historyIdentity.canRecord) {
          historyController.updateHistory(
-@@ -1142,7 +1321,7 @@ class _PlayerItemState extends State<PlayerItem>
+@@ -1142,7 +1369,7 @@ class _PlayerItemState extends State<PlayerItem>
        final playingSelection = videoPageController.playbackEpisode;
        final playingRoadData =
            videoPageController.roadList[playingSelection.road];
@@ -684,7 +960,7 @@ index 1acb1ce..1f50872 100644
          if (playerController.playback.resumedNearEnd) {
            // Replay stale near-end resumes instead of advancing to the next episode.
            unawaited(playerController.playback.restartFromBeginning());
-@@ -1297,6 +1476,7 @@ class _PlayerItemState extends State<PlayerItem>
+@@ -1297,6 +1524,7 @@ class _PlayerItemState extends State<PlayerItem>
  
    @override
    void dispose() {
@@ -692,7 +968,7 @@ index 1acb1ce..1f50872 100644
      // The route-scoped PlayerController owns playback disposal.
      _fullscreenListener();
      _playerSizeListener();
-@@ -1496,6 +1676,8 @@ class _PlayerItemState extends State<PlayerItem>
+@@ -1496,6 +1724,8 @@ class _PlayerItemState extends State<PlayerItem>
                              handleScreenShot: handleScreenshot,
                              showScreenshotCandidates: showScreenshotCandidates,
                              skipOP: skipOP,
@@ -701,7 +977,7 @@ index 1acb1ce..1f50872 100644
                            ),
                      Positioned.fill(
                        left: 16,
-@@ -1588,6 +1770,22 @@ class _PlayerItemState extends State<PlayerItem>
+@@ -1588,6 +1818,22 @@ class _PlayerItemState extends State<PlayerItem>
                                },
                              ),
                      ),
@@ -807,10 +1083,10 @@ index bc2bdf1..0a688cf 100644
          onPressed: () => context.pushNamed('/settings/history/'),
 diff --git a/lib/pages/search/media_search_page.dart b/lib/pages/search/media_search_page.dart
 new file mode 100644
-index 0000000..345620b
+index 0000000..9661ee5
 --- /dev/null
 +++ b/lib/pages/search/media_search_page.dart
-@@ -0,0 +1,464 @@
+@@ -0,0 +1,471 @@
 +import 'dart:async';
 +
 +import 'package:flutter/material.dart';
@@ -1213,6 +1489,13 @@ index 0000000..345620b
 +            src: hit.item.src,
 +            roads: roads,
 +            cover: widget.title.cover?.toString() ?? '',
++            alternatives: [
++              for (final choice in choices)
++                if (choice.source != hit.source)
++                  OnlinePlaybackSource(
++                    installed[choice.source]!, choice.item.name, choice.item.src,
++                  ),
++            ],
 +          ),
 +        ),
 +      );
@@ -1631,10 +1914,141 @@ index 61693d8..27b9502 100644
                            SliverToBoxAdapter(child: _header()),
                            SliverToBoxAdapter(child: _discovery()),
 diff --git a/lib/pages/settings/player_settings.dart b/lib/pages/settings/player_settings.dart
-index 322325e..76a8750 100644
+index 322325e..4bb8ed6 100644
 --- a/lib/pages/settings/player_settings.dart
 +++ b/lib/pages/settings/player_settings.dart
-@@ -365,7 +365,7 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
+@@ -10,6 +10,8 @@ import 'package:kazumi/pages/settings/low_memory_mode_settings.dart';
+ import 'package:kazumi/utils/constants.dart';
+ import 'package:kazumi/services/storage/storage.dart';
+ import 'package:kazumi/services/player/pip_utils.dart';
++import 'package:kazumi/services/player/buffering_watchdog.dart';
++import 'package:kazumi/services/player/hls_segment_cache.dart';
+ import 'package:kazumi/bean/settings/settings_list.dart';
+ import 'package:kazumi/utils/device.dart';
+ 
+@@ -37,6 +39,9 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
+   late bool playerDebugMode;
+   late bool playerDisableAnimations;
+   late bool forceAdBlocker;
++  late bool autoSwitchOnBuffering;
++  late int bufferingSwitchSeconds;
++  late bool hlsSegmentCache;
+   late bool autoPlayNext;
+   late bool backgroundPlayback;
+   late bool brightnessVolumeGesture;
+@@ -74,6 +79,10 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
+     playerDisableAnimations =
+         GStorage.getSetting<bool>(SettingsKeys.playerDisableAnimations);
+     forceAdBlocker = GStorage.getSetting<bool>(SettingsKeys.forceAdBlocker);
++    autoSwitchOnBuffering = GStorage.getSetting(SettingsKeys.autoSwitchOnBuffering);
++    bufferingSwitchSeconds = GStorage.getSetting(SettingsKeys.bufferingSwitchSeconds)
++        .clamp(minBufferingSwitchSeconds, maxBufferingSwitchSeconds);
++    hlsSegmentCache = GStorage.getSetting(SettingsKeys.hlsSegmentCache);
+     playerLogLevel = GStorage.getSetting<int>(SettingsKeys.playerLogLevel);
+ 
+     brightnessVolumeGesture =
+@@ -219,6 +228,53 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
+               _maxPlayerControllerLayerDisappearSeconds)
+           .toDouble();
+ 
++  Future<void> _updateBufferingSwitchSeconds() async {
++    final seconds = await KazumiDialog.show<int>(builder: (context) {
++      var value = bufferingSwitchSeconds;
++      return AlertDialog(
++        title: const Text('自动换源等待时间'),
++        content: StatefulBuilder(builder: (context, setDialogState) {
++          return Column(
++            mainAxisSize: MainAxisSize.min,
++            children: [
++              Text('连续卡顿 $value 秒后尝试换源'),
++              Slider(
++                min: minBufferingSwitchSeconds.toDouble(),
++                max: maxBufferingSwitchSeconds.toDouble(),
++                divisions: maxBufferingSwitchSeconds - minBufferingSwitchSeconds,
++                value: value.toDouble(),
++                label: '$value 秒',
++                onChanged: (seconds) => setDialogState(() => value = seconds.round()),
++              ),
++            ],
++          );
++        }),
++        actions: [
++          TextButton(
++            onPressed: KazumiDialog.dismiss,
++            child: const Text('取消'),
++          ),
++          TextButton(
++            onPressed: () => KazumiDialog.dismiss(popWith: value),
++            child: const Text('确定'),
++          ),
++        ],
++      );
++    });
++    if (!mounted || seconds == null) return;
++    await GStorage.putSetting(SettingsKeys.bufferingSwitchSeconds, seconds);
++    if (mounted) setState(() => bufferingSwitchSeconds = seconds);
++  }
++
++  Future<void> _clearHlsCache() async {
++    try {
++      await HlsSegmentCache.shared.clear();
++      if (mounted) KazumiDialog.showToast(message: '已清空 HLS 片段缓存');
++    } catch (_) {
++      if (mounted) KazumiDialog.showToast(message: '清空缓存失败，请稍后重试');
++    }
++  }
++
+   String formatPlayerControllerLayerDisappearSeconds(double seconds) {
+     if (seconds == seconds.roundToDouble()) {
+       return '${seconds.toInt()} 秒';
+@@ -245,6 +301,46 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
+       title: const Text('播放设置'),
+       body: SettingsList(
+         sections: [
++          SettingsSection(
++            title: const Text('播放流畅度'),
++            tiles: [
++              SettingsTile.switchTile(
++                title: const Text('卡顿自动换源'),
++                description: const Text('连续卡住时尝试其他同集线路，保留播放进度'),
++                leading: Icons.swap_horiz_rounded,
++                initialValue: autoSwitchOnBuffering,
++                onToggle: (value) async {
++                  final enabled = value ?? !autoSwitchOnBuffering;
++                  await GStorage.putSetting(SettingsKeys.autoSwitchOnBuffering, enabled);
++                  if (mounted) setState(() => autoSwitchOnBuffering = enabled);
++                },
++              ),
++              if (autoSwitchOnBuffering)
++                SettingsTile(
++                  title: const Text('自动换源等待时间'),
++                  description: Text('$bufferingSwitchSeconds 秒'),
++                  leading: Icons.timer_outlined,
++                  onPressed: (_) => _updateBufferingSwitchSeconds(),
++                ),
++              SettingsTile.switchTile(
++                title: const Text('HLS 片段缓存'),
++                description: const Text('下次打开视频时生效，可复用支持的点播片段'),
++                leading: Icons.storage_rounded,
++                initialValue: hlsSegmentCache,
++                onToggle: (value) async {
++                  final enabled = value ?? !hlsSegmentCache;
++                  await GStorage.putSetting(SettingsKeys.hlsSegmentCache, enabled);
++                  if (mounted) setState(() => hlsSegmentCache = enabled);
++                },
++              ),
++              SettingsTile(
++                title: const Text('清空 HLS 片段缓存'),
++                description: const Text('缓存上限 256 MB'),
++                leading: Icons.delete_outline_rounded,
++                onPressed: (_) => _clearHlsCache(),
++              ),
++            ],
++          ),
+           SettingsSection(
+             title: Text('解码与渲染'),
+             tiles: [
+@@ -365,7 +461,7 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
                    setState(() {});
                  },
                  title: Text('广告过滤'),
@@ -1657,20 +2071,22 @@ index 636958b..a9a0982 100644
                        if (index == 0) onEpisodesSelected();
                      },
 diff --git a/lib/pages/video/video_controller.dart b/lib/pages/video/video_controller.dart
-index 08b310b..e366887 100644
+index 08b310b..8a9a153 100644
 --- a/lib/pages/video/video_controller.dart
 +++ b/lib/pages/video/video_controller.dart
-@@ -2,7 +2,9 @@ import 'dart:async';
+@@ -2,7 +2,11 @@ import 'dart:async';
  import 'package:flutter_modular/flutter_modular.dart';
  import 'package:kazumi/modules/roads/road_module.dart';
  import 'package:kazumi/pages/video/video_playback_args.dart';
 +import 'package:kazumi/plugins/api_rule_config.dart';
  import 'package:kazumi/plugins/plugins.dart';
++import 'package:kazumi/services/player/buffering_watchdog.dart';
++import 'package:kazumi/services/plugin/rule_engine_models.dart' show RuleCancelToken;
 +import 'package:kazumi/services/player/source_ad_filter.dart';
  import 'package:kazumi/pages/history/history_controller.dart';
  import 'package:kazumi/pages/player/player_controller.dart';
  import 'package:kazumi/modules/bangumi/bangumi_item.dart';
-@@ -11,6 +13,7 @@ import 'package:kazumi/modules/history/history_module.dart';
+@@ -11,6 +15,7 @@ import 'package:kazumi/modules/history/history_module.dart';
  import 'package:kazumi/repositories/download_repository.dart';
  import 'package:kazumi/services/download/download_manager.dart';
  import 'package:kazumi/services/video_source/services.dart';
@@ -1678,7 +2094,54 @@ index 08b310b..e366887 100644
  import 'package:kazumi/bean/dialog/dialog_helper.dart';
  import 'package:mobx/mobx.dart';
  import 'package:kazumi/services/logging/logger.dart';
-@@ -272,6 +275,17 @@ abstract class _VideoPageController with Store implements Disposable {
+@@ -137,6 +142,12 @@ abstract class _VideoPageController with Store implements Disposable {
+   var roadList = ObservableList<Road>();
+ 
+   late Plugin currentPlugin;
++  List<OnlinePlaybackSource> _onlineSources = const [];
++  final _onlinePlaylists = <(String, String), OnlineVideoPlaybackArgs>{};
++  final _triedEpisodes = <(String, String)>{};
++  bool _switchingAfterStall = false;
++  int _switchRevision = 0;
++  RuleCancelToken? _switchQuery;
+ 
+   String _offlinePluginName = '';
+ 
+@@ -158,12 +169,12 @@ abstract class _VideoPageController with Store implements Disposable {
+   void applyPlaybackArgs(VideoPlaybackArgs args) {
+     switch (args) {
+       case OnlineVideoPlaybackArgs():
+-        bangumiItem = args.bangumiItem;
+-        currentPlugin = args.plugin;
+-        title = args.title;
+-        src = args.src;
+-        roadList.clear();
+-        roadList.addAll(args.roads);
++        _onlineSources = [
++          OnlinePlaybackSource(args.plugin, args.title, args.src),
++          ...args.alternatives,
++        ];
++        _onlinePlaylists[(args.plugin.name, args.src)] = args;
++        _applyOnlineSource(args);
+       case OfflineVideoPlaybackArgs():
+         _initForOfflinePlayback(
+           bangumiItem: args.bangumiItem,
+@@ -175,6 +186,14 @@ abstract class _VideoPageController with Store implements Disposable {
+     }
+   }
+ 
++  void _applyOnlineSource(OnlineVideoPlaybackArgs args) {
++    bangumiItem = args.bangumiItem;
++    currentPlugin = args.plugin;
++    title = args.title;
++    src = args.src;
++    roadList = ObservableList.of(args.roads);
++  }
++
+   @action
+   void _initForOfflinePlayback({
+     required BangumiItem bangumiItem,
+@@ -272,6 +291,17 @@ abstract class _VideoPageController with Store implements Disposable {
      return (listIndex: index + 1, roadIndex: roadIndex);
    }
  
@@ -1696,7 +2159,41 @@ index 08b310b..e366887 100644
    int getHistoryOffsetFor(PlaybackHistoryIdentity identity) {
      final playResume = GStorage.getSetting(SettingsKeys.playResume);
      if (playResume != true) {
-@@ -464,7 +478,7 @@ abstract class _VideoPageController with Store implements Disposable {
+@@ -420,13 +450,32 @@ abstract class _VideoPageController with Store implements Disposable {
+     int currentRoad = 0,
+     int offset = 0,
+     required PlayerController playerController,
++  }) {
++    _cancelSourceSwitch();
++    _triedEpisodes.clear();
++    return _changeEpisode(
++      episode, currentRoad: currentRoad, offset: offset,
++      playerController: playerController,
++    );
++  }
++
++  Future<void> _changeEpisode(
++    int episode, {
++    required int currentRoad,
++    required int offset,
++    required PlayerController playerController,
++    OnlineVideoPlaybackArgs? replacement,
++    VideoSource? resolvedSource,
+   }) async {
+     final session = _playbackSessions.begin();
+     final selection = VideoEpisodeSelection(
+       episode: episode,
+       road: currentRoad,
+     );
+-    _beginEpisodeSwitch(selection);
++    runInAction(() {
++      if (replacement != null) _applyOnlineSource(replacement);
++      _beginEpisodeSwitch(selection);
++    });
+     _danmakuSessions.cancel();
+     playerController.danmaku.finishDanmakuLoad();
+     _videoSourceService?.cancel();
+@@ -464,15 +513,116 @@ abstract class _VideoPageController with Store implements Disposable {
        resolvedEpisode.pageUrl,
      );
  
@@ -1705,7 +2202,116 @@ index 08b310b..e366887 100644
        urlItem,
        offset,
        resolvedEpisode: resolvedEpisode,
-@@ -543,6 +557,7 @@ abstract class _VideoPageController with Store implements Disposable {
+       session: session,
+       playerController: playerController,
++      resolvedSource: resolvedSource,
+     );
+   }
+ 
++  void _cancelSourceSwitch() {
++    _switchRevision++;
++    _switchQuery?.cancel();
++    _switchQuery = null;
++  }
++
++  Future<void> switchAfterStall({
++    required int offset,
++    required PlayerController playerController,
++    required bool Function() stillStalled,
++  }) async {
++    final selection = playingEpisode;
++    if (isOfflineMode || selection == null || _switchingAfterStall) return;
++    final episode = resolveEpisode(selection);
++    if (episode == null) return;
++
++    final revision = _switchRevision;
++    bool canSwitch() =>
++        revision == _switchRevision && stillStalled() &&
++        GStorage.getSetting(SettingsKeys.autoSwitchOnBuffering);
++    _switchingAfterStall = true;
++    final activeKey = (currentPlugin.name, src);
++    _triedEpisodes.add((currentPlugin.name, normalizeEpisodeUrl(
++      currentPlugin.baseUrl, episode.pageUrl,
++    )));
++    try {
++      for (final source in [
++        OnlinePlaybackSource(currentPlugin, title, src),
++        ..._onlineSources.where((source) =>
++            (source.plugin.name, source.src) != activeKey),
++      ]) {
++        if (!canSwitch()) return;
++        final args = await _loadFallbackPlaylist(source);
++        if (!canSwitch()) return;
++        if (args == null) continue;
++        for (final (roadIndex, road) in args.roads.indexed) {
++          final match = matchingEpisode(road, episode.displayTitle);
++          if (match == null) continue;
++          final url = normalizeEpisodeUrl(source.plugin.baseUrl, road.data[match - 1]);
++          final attempt = (source.plugin.name, url);
++          if (!_triedEpisodes.add(attempt)) continue;
++          VideoSource resolved;
++          try {
++            resolved = await _resolveOnlineSource(url, offset, source.plugin);
++          } catch (_) {
++            if (!canSwitch()) return;
++            continue;
++          }
++          if (!canSwitch()) {
++            if (revision == _switchRevision) _triedEpisodes.remove(attempt);
++            return;
++          }
++          KazumiDialog.showToast(message: '播放卡顿，正在切换到 ${source.plugin.name} · ${road.name}');
++          await _changeEpisode(
++            match,
++            currentRoad: roadIndex,
++            offset: offset,
++            playerController: playerController,
++            replacement: (source.plugin.name, source.src) == activeKey ? null : args,
++            resolvedSource: resolved,
++          );
++          return;
++        }
++      }
++      if (canSwitch()) KazumiDialog.showToast(message: '当前集没有其他可用的播放线路');
++    } finally {
++      _switchingAfterStall = false;
++    }
++  }
++
++  Future<OnlineVideoPlaybackArgs?> _loadFallbackPlaylist(
++    OnlinePlaybackSource source,
++  ) async {
++    final key = (source.plugin.name, source.src);
++    final existing = _onlinePlaylists[key];
++    if (existing != null) return existing;
++    final token = _switchQuery = RuleCancelToken();
++    try {
++      final roads = await source.plugin
++          .queryChapterRoads(source.src, cancelToken: token)
++          .timeout(const Duration(seconds: 8));
++      if (token.isCancelled) return null;
++      final args = bangumiItem.hasBangumiSubject
++          ? OnlineVideoPlaybackArgs(
++              bangumiItem: bangumiItem, plugin: source.plugin,
++              title: source.title, src: source.src, roads: roads,
++            )
++          : OnlineVideoPlaybackArgs.fromMediaSearch(
++              plugin: source.plugin, title: source.title,
++              src: source.src, roads: roads, cover: bangumiItem.images['large'] ?? '',
++            );
++      return _onlinePlaylists[key] = args;
++    } catch (_) {
++      return null;
++    } finally {
++      if (identical(_switchQuery, token)) _switchQuery = null;
++      token.cancel();
++    }
++  }
++
+   Future<void> _changeOfflineEpisode(
+     VideoEpisodeSelection selection,
+     int offset, {
+@@ -543,6 +693,7 @@ abstract class _VideoPageController with Store implements Disposable {
      PlaybackInitParams params,
      AsyncSession session,
    ) async {
@@ -1713,7 +2319,7 @@ index 08b310b..e366887 100644
      final danmakuSession = _danmakuSessions.begin();
      playerController.danmaku.beginDanmakuLoad();
      try {
-@@ -586,28 +601,23 @@ abstract class _VideoPageController with Store implements Disposable {
+@@ -586,28 +737,16 @@ abstract class _VideoPageController with Store implements Disposable {
      return downloadManager.getLocalVideoPath(episode);
    }
  
@@ -1724,6 +2330,7 @@ index 08b310b..e366887 100644
      required EpisodeRef resolvedEpisode,
      required AsyncSession session,
      required PlayerController playerController,
++    VideoSource? resolvedSource,
    }) async {
 -    _videoSourceService ??= WebViewVideoSourceService();
 -
@@ -1740,19 +2347,11 @@ index 08b310b..e366887 100644
 -        useLegacyParser: currentPlugin.useLegacyParser,
 -        offset: offset,
 -      );
-+      final format = _directMediaFormat(url);
-+      final source = format == null
-+          ? await _resolveEpisodePage(url, offset)
-+          : VideoSource(
-+              url: url,
-+              offset: offset,
-+              type: VideoSourceType.online,
-+              format: format,
-+            );
++      final source = resolvedSource ?? await _resolveOnlineSource(url, offset, currentPlugin);
  
        if (session.isStale) {
          return;
-@@ -616,9 +626,6 @@ abstract class _VideoPageController with Store implements Disposable {
+@@ -616,14 +755,12 @@ abstract class _VideoPageController with Store implements Disposable {
        KazumiLogger()
            .i('VideoPageController: resolved video URL: ${source.url}');
  
@@ -1762,7 +2361,13 @@ index 08b310b..e366887 100644
        final params = PlaybackInitParams(
          videoUrl: source.url,
          offset: source.offset,
-@@ -637,7 +644,9 @@ abstract class _VideoPageController with Store implements Disposable {
+         isLocalPlayback: false,
+         videoSourceFormat: source.format,
++        playOnOpen: resolvedSource != null,
+         bangumiId: bangumiItem.id,
+         pluginName: currentPlugin.name,
+         episode: resolvedEpisode.listIndex,
+@@ -637,7 +774,9 @@ abstract class _VideoPageController with Store implements Disposable {
            if (currentPlugin.referer.isNotEmpty)
              'referer': currentPlugin.referer,
          },
@@ -1773,13 +2378,21 @@ index 08b310b..e366887 100644
          episodeTitle: resolvedEpisode.displayTitle,
          referer: currentPlugin.referer,
          currentRoad: resolvedEpisode.roadIndex,
-@@ -672,6 +681,37 @@ abstract class _VideoPageController with Store implements Disposable {
+@@ -656,6 +795,7 @@ abstract class _VideoPageController with Store implements Disposable {
+         unawaited(_loadPlaybackDanmaku(playerController, params, session));
+       } else if (session.isActive) {
+         _playbackSessions.cancel();
++        if (resolvedSource != null) _failLoading('切换后的线路加载失败，请手动选择其他线路');
+       }
+     } on VideoSourceTimeoutException {
+       if (session.isStale) {
+@@ -672,6 +812,43 @@ abstract class _VideoPageController with Store implements Disposable {
      }
    }
  
-+  VideoSourceFormat? _directMediaFormat(String url) {
++  VideoSourceFormat? _directMediaFormat(String url, [Plugin? plugin]) {
 +    if (bangumiItem.hasBangumiSubject ||
-+        currentPlugin.chapterMode != RuleMode.api) {
++        (plugin ?? currentPlugin).chapterMode != RuleMode.api) {
 +      return null;
 +    }
 +    final uri = Uri.tryParse(url);
@@ -1794,7 +2407,13 @@ index 08b310b..e366887 100644
 +    return null;
 +  }
 +
-+  Future<VideoSource> _resolveEpisodePage(String url, int offset) async {
++  Future<VideoSource> _resolveOnlineSource(String url, int offset, Plugin plugin) async {
++    final format = _directMediaFormat(url, plugin);
++    if (format != null) {
++      return VideoSource(
++        url: url, offset: offset, type: VideoSourceType.online, format: format,
++      );
++    }
 +    final service = _videoSourceService ??= WebViewVideoSourceService();
 +    _logSubscription ??= service.onLog.listen((log) {
 +      if (!_logStreamController.isClosed) {
@@ -1803,7 +2422,7 @@ index 08b310b..e366887 100644
 +    });
 +    return service.resolve(
 +      url,
-+      useLegacyParser: currentPlugin.useLegacyParser,
++      useLegacyParser: plugin.useLegacyParser,
 +      offset: offset,
 +    );
 +  }
@@ -1811,6 +2430,14 @@ index 08b310b..e366887 100644
    void _resetEpisodeComments() {
      _commentSessions.cancel();
      episodeInfo.reset();
+@@ -745,6 +922,7 @@ abstract class _VideoPageController with Store implements Disposable {
+   void dispose() {
+     unawaited(fullscreen.close());
+     _playbackSessions.cancel();
++    _cancelSourceSwitch();
+     _danmakuSessions.cancel();
+     _commentSessions.cancel();
+     _logSubscription?.cancel();
 diff --git a/lib/pages/video/video_page.dart b/lib/pages/video/video_page.dart
 index aa774e7..fe8c9f9 100644
 --- a/lib/pages/video/video_page.dart
@@ -1857,7 +2484,7 @@ index aa774e7..fe8c9f9 100644
              ),
            ),
 diff --git a/lib/pages/video/video_playback_args.dart b/lib/pages/video/video_playback_args.dart
-index d28b9f1..670194d 100644
+index d28b9f1..e8354b2 100644
 --- a/lib/pages/video/video_playback_args.dart
 +++ b/lib/pages/video/video_playback_args.dart
 @@ -1,3 +1,6 @@
@@ -1867,8 +2494,11 @@ index d28b9f1..670194d 100644
  import 'package:kazumi/modules/bangumi/bangumi_item.dart';
  import 'package:kazumi/modules/download/download_module.dart';
  import 'package:kazumi/modules/roads/road_module.dart';
-@@ -21,6 +24,42 @@ class OnlineVideoPlaybackArgs extends VideoPlaybackArgs {
+@@ -19,12 +22,60 @@ class OnlineVideoPlaybackArgs extends VideoPlaybackArgs {
+     required this.title,
+     required this.src,
      required this.roads,
++    this.alternatives = const [],
    });
  
 +  factory OnlineVideoPlaybackArgs.fromMediaSearch({
@@ -1877,6 +2507,7 @@ index d28b9f1..670194d 100644
 +    required String src,
 +    required List<Road> roads,
 +    String cover = '',
++    List<OnlinePlaybackSource> alternatives = const [],
 +  }) {
 +    // Preserve the existing player and history model with a stable local ID
 +    // that cannot be confused with a Bangumi subject ID.
@@ -1904,12 +2535,26 @@ index d28b9f1..670194d 100644
 +      title: title,
 +      src: src,
 +      roads: roads,
++      alternatives: alternatives,
 +    );
 +  }
 +
    final Plugin plugin;
    final String title;
    final String src;
+   final List<Road> roads;
++  final List<OnlinePlaybackSource> alternatives;
++}
++
++class OnlinePlaybackSource {
++  const OnlinePlaybackSource(this.plugin, this.title, this.src);
++
++  final Plugin plugin;
++  final String title;
++  final String src;
+ }
+ 
+ class OfflineVideoPlaybackArgs extends VideoPlaybackArgs {
 diff --git a/lib/services/media/media_library.dart b/lib/services/media/media_library.dart
 new file mode 100644
 index 0000000..0f5c7bc
@@ -1964,6 +2609,640 @@ index 0000000..0f5c7bc
 +    );
 +  });
 +}
+diff --git a/lib/services/player/buffering_watchdog.dart b/lib/services/player/buffering_watchdog.dart
+new file mode 100644
+index 0000000..205b80e
+--- /dev/null
++++ b/lib/services/player/buffering_watchdog.dart
+@@ -0,0 +1,64 @@
++import 'package:kazumi/modules/roads/road_module.dart';
++
++const minBufferingSwitchSeconds = 5;
++const maxBufferingSwitchSeconds = 60;
++
++class BufferingWatchdog {
++  static const progressTolerance = Duration(milliseconds: 200);
++
++  Object? _playback;
++  Duration _position = Duration.zero;
++  Duration? _since;
++  bool _reported = false;
++
++  bool reachedTimeout({
++    required Object? playback,
++    required Duration position,
++    required bool stalled,
++    required Duration now,
++    required Duration timeout,
++  }) {
++    if (!stalled || playback == null) {
++      _since = null;
++      return false;
++    }
++    if (_since == null ||
++        !identical(_playback, playback) ||
++        (position - _position).abs() > progressTolerance) {
++      _playback = playback;
++      _position = position;
++      _since = now;
++      _reported = false;
++    }
++    if (_reported || now - _since! < timeout) return false;
++    _reported = true;
++    return true;
++  }
++}
++
++// Generic titles can contain years, dates, part numbers and specials.
++// Only compare numeric episode labels when both are unambiguous.
++final _episodeNumber = RegExp(
++  r'^(?:第\s*|(?:ep(?:isode)?)[.\s_-]*\s*)?0*(\d+)\s*[集话話]?(?:\s*[：: -]\s*.+)?$',
++  caseSensitive: false,
++);
++
++int? matchingEpisode(Road road, String title) {
++  final label = title.trim().toLowerCase();
++  if (label.isEmpty) return null;
++  final number = _episodeNumber.firstMatch(label)?.group(1);
++  final exact = <int>[];
++  final numbered = <int>[];
++  for (final (index, identifier) in road.identifier.indexed) {
++    if (index >= road.data.length || road.data[index].trim().isEmpty) continue;
++    final candidate = identifier.trim().toLowerCase();
++    if (candidate == label) exact.add(index + 1);
++    if (number != null &&
++        _episodeNumber.firstMatch(candidate)?.group(1) == number) {
++      numbered.add(index + 1);
++    }
++  }
++  if (exact.length == 1) return exact.single;
++  if (exact.isEmpty && numbered.length == 1) return numbered.single;
++  return null;
++}
+diff --git a/lib/services/player/hls_segment_cache.dart b/lib/services/player/hls_segment_cache.dart
+new file mode 100644
+index 0000000..d7c1a50
+--- /dev/null
++++ b/lib/services/player/hls_segment_cache.dart
+@@ -0,0 +1,476 @@
++import 'dart:async';
++import 'dart:convert';
++import 'dart:io';
++import 'dart:math';
++import 'dart:typed_data';
++
++import 'package:crypto/crypto.dart';
++import 'package:kazumi/utils/async_serial_queue.dart';
++import 'package:path/path.dart' as path;
++import 'package:path_provider/path_provider.dart';
++
++/// A temporary, size-limited store for complete public VOD fragments.
++class HlsSegmentCache {
++  HlsSegmentCache(this._directory);
++
++  static final shared = HlsSegmentCache(() async {
++    final directory = await getTemporaryDirectory();
++    return Directory(path.join(directory.path, 'hls-vod-fragments-v1'));
++  });
++
++  static const maxBytes = 256 * 1024 * 1024;
++  static const maxFragmentBytes = 8 * 1024 * 1024;
++  static const lifetime = Duration(hours: 24);
++
++  final Future<Directory> Function() _directory;
++  final _queue = AsyncSerialQueue();
++  final _entries = <String, ({int size, DateTime expires})>{};
++  Directory? _loadedDirectory;
++  int _bytes = 0;
++  int _generation = 0;
++
++  int get generation => _generation;
++
++  Future<Directory> _load() async {
++    final loaded = _loadedDirectory;
++    if (loaded != null) return loaded;
++    final directory = await (await _directory()).create(recursive: true);
++    final now = DateTime.now();
++    await for (final entity in directory.list(followLinks: false)) {
++      if (entity is! File) continue;
++      final name = path.basename(entity.path);
++      final stat = await entity.stat();
++      if (!RegExp(r'^[a-f0-9]{64}$').hasMatch(name) ||
++          !stat.modified.isAfter(now) ||
++          stat.size <= 0 ||
++          stat.size > maxFragmentBytes) {
++        await entity.delete();
++      } else {
++        _entries[name] = (size: stat.size, expires: stat.modified);
++        _bytes += stat.size;
++      }
++    }
++    await _trim(directory, 0);
++    return _loadedDirectory = directory;
++  }
++
++  Future<void> _remove(Directory directory, String key) async {
++    final entry = _entries.remove(key);
++    if (entry == null) return;
++    _bytes -= entry.size;
++    try {
++      await File(path.join(directory.path, key)).delete();
++    } on FileSystemException {
++      // The operating system may already have removed the cache file.
++    }
++  }
++
++  Future<void> _trim(Directory directory, int incoming) async {
++    if (_bytes + incoming <= maxBytes) return;
++    final oldest = _entries.keys.toList()
++      ..sort((a, b) => _entries[a]!.expires.compareTo(_entries[b]!.expires));
++    for (final key in oldest) {
++      await _remove(directory, key);
++      if (_bytes + incoming <= maxBytes) break;
++    }
++  }
++
++  Future<Uint8List?> _read(String key) => _queue.run(() async {
++    try {
++      final directory = await _load();
++      final entry = _entries[key];
++      if (entry == null) return null;
++      if (entry.expires.isAfter(DateTime.now())) {
++        final bytes = await File(path.join(directory.path, key)).readAsBytes();
++        if (bytes.length == entry.size) return bytes;
++      }
++      await _remove(directory, key);
++    } on FileSystemException {
++      // Cache failures leave normal streaming available.
++    }
++    return null;
++  });
++
++  Future<void> _write(
++    String key,
++    Uint8List bytes,
++    Duration freshness,
++    int generation,
++  ) => _queue.run(() async {
++    if (generation != _generation || bytes.isEmpty) return;
++    try {
++      final directory = await _load();
++      await _remove(directory, key);
++      await _trim(directory, bytes.length);
++      await directory.create(recursive: true);
++      final file = File(path.join(directory.path, '$key.part'));
++      await file.writeAsBytes(bytes);
++      final expires = DateTime.now().add(freshness);
++      // Store expiry in the file timestamp so it survives an app restart.
++      await file.setLastModified(expires);
++      await file.rename(path.join(directory.path, key));
++      _entries[key] = (size: bytes.length, expires: expires);
++      _bytes += bytes.length;
++    } on FileSystemException {
++      // Disk space and temporary-directory cleanup can race playback.
++    }
++  });
++
++  Future<void> clear() {
++    _generation++;
++    return _queue.run(() async {
++      final directory = await _directory();
++      if (await directory.exists()) await directory.delete(recursive: true);
++      _loadedDirectory = null;
++      _entries.clear();
++      _bytes = 0;
++    });
++  }
++}
++
++/// Serves one validated on-demand media playlist on loopback. Only URLs
++/// listed in that playlist can be requested through this server.
++class HlsCachePlayback {
++  HlsCachePlayback._(
++    this._server,
++    this._client,
++    this._headers,
++    this._cache,
++    this._token,
++    this._playlist,
++    this._fragments,
++    this._scope,
++  );
++
++  static const _manifestTimeout = Duration(seconds: 4);
++  static final _segmentExtension = RegExp(
++    r'\.(ts|m4s|mp4|aac|mp3|vtt)$',
++    caseSensitive: false,
++  );
++  static final _uriAttribute = RegExp(r'\bURI="([^"]+)"');
++  static final _unsupportedTag = RegExp(
++    r'^#EXT-X-(KEY|SESSION-KEY|STREAM-INF|I-FRAME-STREAM-INF|MEDIA|BYTERANGE|'
++    r'DEFINE|PART|PRELOAD-HINT|RENDITION-REPORT)(:|$)',
++    multiLine: true,
++  );
++  static final _random = Random.secure();
++
++  final HttpServer _server;
++  final HttpClient _client;
++  final Map<String, String> _headers;
++  final HlsSegmentCache _cache;
++  final String _token;
++  final String _playlist;
++  final Map<String, Uri> _fragments;
++  final String _scope;
++
++  String get _baseUrl => 'http://127.0.0.1:${_server.port}/$_token';
++  String get url => '$_baseUrl/index.m3u8';
++
++  static bool _publicHttpUrl(Uri uri) =>
++      (uri.scheme == 'https' || uri.scheme == 'http') &&
++      uri.host.isNotEmpty &&
++      uri.userInfo.isEmpty &&
++      !uri.hasQuery;
++
++  static bool shouldTry(String url, {required bool isHls}) {
++    final uri = Uri.tryParse(url);
++    return uri != null &&
++        _publicHttpUrl(uri) &&
++        (isHls || uri.path.toLowerCase().endsWith('.m3u8'));
++  }
++
++  static Future<HlsCachePlayback?> open(
++    String url, {
++    required Map<String, String> headers,
++    HlsSegmentCache? cache,
++  }) async {
++    final uri = Uri.tryParse(url);
++    if (uri == null ||
++        !_publicHttpUrl(uri) ||
++        headers.keys.any(
++          (name) =>
++              !const {'user-agent', 'referer'}.contains(name.toLowerCase()),
++        ))
++      return null;
++
++    final client = HttpClient()
++      ..connectionTimeout = _manifestTimeout
++      ..idleTimeout = const Duration(seconds: 10);
++    HttpServer? server;
++    var attached = false;
++    try {
++      final response = await _get(
++        client,
++        uri,
++        headers,
++      ).timeout(_manifestTimeout);
++      final base = _finalUri(uri, response);
++      if (response.statusCode != HttpStatus.ok ||
++          !_publicHttpUrl(base) ||
++          _freshness(response.headers) == null)
++        return null;
++      final contents = await _readManifest(response).timeout(_manifestTimeout);
++      if (contents == null) return null;
++      final fragments = <String, Uri>{};
++      final playlist = _rewrite(contents, base, fragments);
++      if (playlist == null) return null;
++      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
++      final token = List.generate(18, (_) => _random.nextInt(256));
++      final referer = headers.entries
++          .where((entry) => entry.key.toLowerCase() == 'referer')
++          .map((entry) => entry.value)
++          .join();
++      final playback = HlsCachePlayback._(
++        server,
++        client,
++        Map.of(headers),
++        cache ?? HlsSegmentCache.shared,
++        base64Url.encode(token),
++        playlist,
++        fragments,
++        jsonEncode([
++          uri.toString(),
++          referer,
++          sha256.convert(utf8.encode(contents)).toString(),
++        ]),
++      );
++      server.listen(playback._serve);
++      attached = true;
++      return playback;
++    } on Exception {
++      return null;
++    } finally {
++      if (!attached) {
++        client.close(force: true);
++        await server?.close(force: true);
++      }
++    }
++  }
++
++  static Future<String?> _readManifest(HttpClientResponse response) async {
++    final bytes = BytesBuilder(copy: false);
++    await for (final chunk in response) {
++      bytes.add(chunk);
++      if (bytes.length > 1024 * 1024) return null;
++    }
++    return utf8.decode(bytes.takeBytes(), allowMalformed: true);
++  }
++
++  static String? _rewrite(
++    String contents,
++    Uri base,
++    Map<String, Uri> fragments,
++  ) {
++    final lines = const LineSplitter().convert(contents);
++    if (lines.isEmpty ||
++        lines.first.trim() != '#EXTM3U' ||
++        !lines.any((line) => line.trim() == '#EXT-X-ENDLIST') ||
++        !lines.any((line) => line.startsWith('#EXTINF:')) ||
++        _unsupportedTag.hasMatch(contents))
++      return null;
++
++    String? register(String reference) {
++      final uri = base.resolve(reference);
++      final extension = _segmentExtension.firstMatch(uri.path)?.group(0);
++      if (!_publicHttpUrl(uri) || extension == null) return null;
++      final local = 'f${fragments.length}$extension';
++      fragments[local] = uri;
++      return local;
++    }
++
++    final result = <String>[];
++    for (final line in lines) {
++      final trimmed = line.trim();
++      if (trimmed.isEmpty) continue;
++      if (!trimmed.startsWith('#')) {
++        final local = register(trimmed);
++        if (local == null) return null;
++        result.add(local);
++      } else if (trimmed.startsWith('#EXT-X-MAP:')) {
++        final match = _uriAttribute.firstMatch(trimmed);
++        if (match == null || trimmed.contains('BYTERANGE=')) return null;
++        final local = register(match.group(1)!);
++        if (local == null) return null;
++        result.add(
++          trimmed.replaceRange(match.start, match.end, 'URI="$local"'),
++        );
++      } else {
++        // Leave complex playlists to the native HLS demuxer.
++        if (trimmed.startsWith('#EXT') && _uriAttribute.hasMatch(trimmed))
++          return null;
++        result.add(trimmed);
++      }
++    }
++    return fragments.isEmpty ? null : result.join('\n');
++  }
++
++  static Future<HttpClientResponse> _get(
++    HttpClient client,
++    Uri uri,
++    Map<String, String> headers, {
++    String? range,
++  }) async {
++    final request = await client.getUrl(uri);
++    headers.forEach(request.headers.set);
++    request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
++    if (range != null) request.headers.set(HttpHeaders.rangeHeader, range);
++    return request.close();
++  }
++
++  static Uri _finalUri(Uri uri, HttpClientResponse response) => response
++      .redirects
++      .fold<Uri>(uri, (base, redirect) => base.resolveUri(redirect.location));
++
++  static Duration? _freshness(HttpHeaders headers) {
++    if (headers[HttpHeaders.setCookieHeader] != null ||
++        (headers[HttpHeaders.varyHeader] ?? []).any(
++          (line) => line
++              .split(',')
++              .any((field) => field.trim().toLowerCase() != 'accept-encoding'),
++        )) {
++      return null;
++    }
++    var maxAge = HlsSegmentCache.lifetime.inSeconds;
++    for (final line in headers[HttpHeaders.cacheControlHeader] ?? <String>[]) {
++      for (final directive in line.toLowerCase().split(',')) {
++        final parts = directive.trim().split('=');
++        if (const {
++          'private',
++          'no-cache',
++          'no-store',
++          'must-revalidate',
++        }.contains(parts.first.trim())) {
++          return null;
++        }
++        if (parts.first.trim() == 'max-age' && parts.length == 2) {
++          final seconds = int.tryParse(parts.last.trim().replaceAll('"', ''));
++          if (seconds != null) maxAge = min(maxAge, seconds);
++        }
++      }
++    }
++    final age = int.tryParse(headers.value(HttpHeaders.ageHeader) ?? '') ?? 0;
++    final expires = headers.value(HttpHeaders.expiresHeader);
++    if (expires != null) {
++      try {
++        maxAge = min(
++          maxAge,
++          HttpDate.parse(expires).difference(DateTime.now()).inSeconds,
++        );
++      } on FormatException {
++        // Some origins use a non-date sentinel to mean expired.
++        return null;
++      }
++    }
++    return maxAge > age ? Duration(seconds: maxAge - age) : null;
++  }
++
++  Future<void> _serve(HttpRequest request) async {
++    final response = request.response;
++    try {
++      final segments = request.uri.pathSegments;
++      if (request.method != 'GET' ||
++          segments.length != 2 ||
++          segments.first != _token) {
++        response.statusCode = HttpStatus.notFound;
++      } else if (segments.last == 'index.m3u8') {
++        response.headers.contentType = ContentType(
++          'application',
++          'vnd.apple.mpegurl',
++        );
++        response.write('$_playlist\n');
++      } else {
++        final fragment = _fragments[segments.last];
++        if (fragment == null) {
++          response.statusCode = HttpStatus.notFound;
++        } else {
++          await _serveFragment(request, fragment);
++        }
++      }
++    } catch (_) {
++      try {
++        response.statusCode = HttpStatus.badGateway;
++      } on StateError {
++        // If streaming has started, closing reports the short read to mpv.
++      }
++    } finally {
++      try {
++        await response.close();
++      } catch (_) {}
++    }
++  }
++
++  Future<void> _serveFragment(HttpRequest request, Uri fragment) async {
++    final response = request.response;
++    final requestedRange = request.headers.value(HttpHeaders.rangeHeader);
++    // FFmpeg probes with an open range starting at zero on ordinary reads.
++    final range = requestedRange == 'bytes=0-' ? null : requestedRange;
++    final key = sha256
++        .convert(utf8.encode(jsonEncode([_scope, fragment.toString()])))
++        .toString();
++    final generation = _cache.generation;
++    if (range == null) {
++      final bytes = await _cache._read(key);
++      if (bytes != null) {
++        response.contentLength = bytes.length;
++        response.headers.contentType = ContentType.binary;
++        response.add(bytes);
++        return;
++      }
++    }
++
++    final upstream = await _get(
++      _client,
++      fragment,
++      _headers,
++      range: range,
++    ).timeout(const Duration(seconds: 8));
++    response.statusCode = upstream.statusCode;
++    for (final name in [
++      HttpHeaders.contentTypeHeader,
++      HttpHeaders.contentRangeHeader,
++      HttpHeaders.acceptRangesHeader,
++    ]) {
++      final values = upstream.headers[name];
++      if (values != null) response.headers.set(name, values);
++    }
++    final length = upstream.contentLength;
++    if (length >= 0 &&
++        upstream.compressionState ==
++            HttpClientResponseCompressionState.notCompressed) {
++      response.contentLength = length;
++    }
++    final freshness = _freshness(upstream.headers);
++    BytesBuilder? copy =
++        range == null &&
++            upstream.statusCode == HttpStatus.ok &&
++            _publicHttpUrl(_finalUri(fragment, upstream)) &&
++            freshness != null &&
++            length <= HlsSegmentCache.maxFragmentBytes &&
++            (upstream.headers.contentType?.mimeType.startsWith('text/') != true)
++        ? BytesBuilder(copy: false)
++        : null;
++    response.bufferOutput = false;
++    final body = upstream.timeout(const Duration(seconds: 8)).map((chunk) {
++      final builder = copy;
++      if (builder != null) {
++        if (builder.length + chunk.length <= HlsSegmentCache.maxFragmentBytes) {
++          builder.add(chunk);
++        } else {
++          copy = null;
++        }
++      }
++      return chunk;
++    });
++    await response.addStream(body);
++    final bytes = copy?.takeBytes();
++    if (bytes != null && (length < 0 || bytes.length == length)) {
++      unawaited(_cache._write(key, bytes, freshness!, generation));
++    }
++  }
++
++  Future<void> close() async {
++    _client.close(force: true);
++    await _server.close(force: true);
++  }
++}
+diff --git a/lib/services/player/playback_cache_policy.dart b/lib/services/player/playback_cache_policy.dart
+index ac0571f..fb6b92d 100644
+--- a/lib/services/player/playback_cache_policy.dart
++++ b/lib/services/player/playback_cache_policy.dart
+@@ -10,14 +10,19 @@ class PlaybackCachePolicy {
+   PlaybackCachePolicy({
+     required bool Function() isLocalPlayback,
+     required Player? Function() currentPlayer,
+-  })  : _isLocalPlayback = isLocalPlayback,
+-        _currentPlayer = currentPlayer;
++    required bool Function() isSuspended,
++  }) : _isLocalPlayback = isLocalPlayback,
++       _currentPlayer = currentPlayer,
++       _isSuspended = isSuspended;
+ 
+   static const int _lowMemoryBufferSize = 2 * 1024 * 1024;
+   static const int _defaultBufferSize = 1500 * 1024 * 1024;
++  static const int _onlineBufferSize = 96 * 1024 * 1024;
++  static const int _meteredBufferSize = 24 * 1024 * 1024;
+ 
+   final bool Function() _isLocalPlayback;
+   final Player? Function() _currentPlayer;
++  final bool Function() _isSuspended;
+   final AsyncSerialQueue _writes = AsyncSerialQueue();
+ 
+   StreamSubscription<void>? _settingsSubscription;
+@@ -27,12 +32,24 @@ class PlaybackCachePolicy {
+       !_isLocalPlayback() &&
+       MeteredNetworkService.isMetered;
+ 
+-  int get bufferSize => LowMemoryMode.current.isEnabled(
+-        isMetered: MeteredNetworkService.isMetered,
+-        isLocalPlayback: _isLocalPlayback(),
+-      )
+-          ? _lowMemoryBufferSize
+-          : _defaultBufferSize;
++  bool get _lowMemory => LowMemoryMode.current.isEnabled(
++    isMetered: MeteredNetworkService.isMetered,
++    isLocalPlayback: _isLocalPlayback(),
++  );
++
++  int get bufferSize {
++    if (_lowMemory) return _lowMemoryBufferSize;
++    if (_isLocalPlayback()) return _defaultBufferSize;
++    return MeteredNetworkService.isMetered
++        ? _meteredBufferSize
++        : _onlineBufferSize;
++  }
++
++  int get _readaheadSeconds {
++    if (_isLocalPlayback()) return 1;
++    if (_lowMemory) return 4;
++    return MeteredNetworkService.isMetered ? 15 : 60;
++  }
+ 
+   void startWatching() {
+     if (_settingsSubscription != null) {
+@@ -61,13 +78,20 @@ class PlaybackCachePolicy {
+         if (!identical(_currentPlayer(), player)) {
+           return;
+         }
+-        final size = bufferSize.toString();
+-        await pp.setProperty('demuxer-max-bytes', size);
+-        await pp.setProperty('demuxer-max-back-bytes', size);
++        final size = bufferSize;
++        final backSize = !_lowMemory && !_isLocalPlayback() ? size ~/ 4 : size;
++        final readahead = _isSuspended() ? 0 : _readaheadSeconds;
++        final cacheSeconds = _isLocalPlayback() && !_isSuspended()
++            ? 36000
++            : readahead;
++        await pp.setProperty('demuxer-max-bytes', '$size');
++        await pp.setProperty('demuxer-max-back-bytes', '$backSize');
++        await pp.setProperty('cache-secs', '$cacheSeconds');
++        await pp.setProperty('demuxer-readahead-secs', '$readahead');
+       });
+     } catch (e) {
+       KazumiLogger().w(
+-        'PlaybackCachePolicy: failed to apply demuxer cache size',
++        'PlaybackCachePolicy: failed to apply demuxer cache settings',
+         error: e,
+       );
+     }
 diff --git a/lib/services/player/playback_markers.dart b/lib/services/player/playback_markers.dart
 new file mode 100644
 index 0000000..2bb6bf4
@@ -2196,10 +3475,10 @@ index 86387cf..f734801 100644
        } on ApiRuleFormatException {
          rethrow;
 diff --git a/lib/services/storage/settings_keys.dart b/lib/services/storage/settings_keys.dart
-index 8a4f192..c9faaa8 100644
+index 8a4f192..948cff8 100644
 --- a/lib/services/storage/settings_keys.dart
 +++ b/lib/services/storage/settings_keys.dart
-@@ -43,6 +43,15 @@ class SettingKey<T> {
+@@ -43,6 +43,24 @@ class SettingKey<T> {
  // Add new settings here. SettingsKeys is the public typed registry used by
  // callers; new keys can use literal string names directly.
  class SettingsKeys {
@@ -2212,9 +3491,28 @@ index 8a4f192..c9faaa8 100644
 +  static const sourceAdFilterOverrides = SettingKey<String>(
 +    'sourceAdFilterOverrides', '{}', group: SettingGroup.player,
 +  );
++  static const autoSwitchOnBuffering = SettingKey<bool>(
++    'autoSwitchOnBuffering', false, group: SettingGroup.player,
++  );
++  static const bufferingSwitchSeconds = SettingKey<int>(
++    'bufferingSwitchSeconds', 12, group: SettingGroup.player,
++  );
++  static const hlsSegmentCache = SettingKey<bool>(
++    'hlsSegmentCache', false, group: SettingGroup.player,
++  );
    static const hAenable = SettingKey<bool>(
      _SettingBoxKey.hAenable,
      true,
+@@ -663,6 +681,9 @@ class SettingsKeys {
+     timelineOnlyShowWatchingBangumis,
+     useSystemFont,
+     forceAdBlocker,
++    autoSwitchOnBuffering,
++    bufferingSwitchSeconds,
++    hlsSegmentCache,
+     backgroundPlayback,
+     proxyEnable,
+     proxyConfigured,
 diff --git a/test/media_search_test.dart b/test/media_search_test.dart
 new file mode 100644
 index 0000000..1aaca7e
@@ -2626,4 +3924,160 @@ index 0000000..1aaca7e
 +
 +  @override
 +  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
++}
+diff --git a/test/playback_stability_test.dart b/test/playback_stability_test.dart
+new file mode 100644
+index 0000000..396b4a8
+--- /dev/null
++++ b/test/playback_stability_test.dart
+@@ -0,0 +1,150 @@
++import 'dart:convert';
++import 'dart:io';
++
++import 'package:flutter_test/flutter_test.dart';
++import 'package:kazumi/modules/roads/road_module.dart';
++import 'package:kazumi/services/player/buffering_watchdog.dart';
++import 'package:kazumi/services/player/hls_segment_cache.dart';
++
++void main() {
++  test(
++    'continuous buffering triggers once per stall and resets with progress',
++    () {
++      final watchdog = BufferingWatchdog();
++      final player = Object();
++      bool sample(int seconds, {int position = 20, bool stalled = true}) {
++        return watchdog.reachedTimeout(
++          playback: player,
++          position: Duration(seconds: position),
++          stalled: stalled,
++          now: Duration(seconds: seconds),
++          timeout: const Duration(seconds: 12),
++        );
++      }
++
++      expect(sample(0), isFalse);
++      expect(sample(11), isFalse);
++      expect(sample(12), isTrue);
++      expect(sample(13), isFalse);
++      expect(sample(14, position: 21), isFalse);
++      expect(sample(25, position: 21), isFalse);
++      expect(sample(26, position: 21), isTrue);
++      expect(sample(27, stalled: false), isFalse);
++      expect(sample(28), isFalse);
++      expect(sample(40), isTrue);
++    },
++  );
++
++  test('fallback matches reordered episodes and skips ambiguous specials', () {
++    final road = Road(
++      name: '线路二',
++      data: ['/ep2', '/ep1', '/special-a', '/special-b'],
++      identifier: ['EP02', '第1集', '番外', '番外'],
++    );
++    expect(matchingEpisode(road, '第 2 话'), 1);
++    expect(matchingEpisode(road, '第1集'), 2);
++    expect(matchingEpisode(road, '番外'), isNull);
++    expect(matchingEpisode(road, '第3集'), isNull);
++  });
++
++  test(
++    'ordinary HLS fragments survive a new player and cache instance',
++    () async {
++      final directory = await Directory.systemTemp.createTemp(
++        'kazumi-fragments-',
++      );
++      addTearDown(() async {
++        if (await directory.exists()) await directory.delete(recursive: true);
++      });
++      final origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
++      addTearDown(() => origin.close(force: true));
++      final client = HttpClient();
++      addTearDown(() => client.close(force: true));
++      var fragmentRequests = 0;
++      origin.listen((request) async {
++        switch (request.uri.path) {
++          case '/episode/index.m3u8':
++            request.response.write(
++              '#EXTM3U\n#EXTINF:4,\n../fragment.ts\n#EXT-X-ENDLIST\n',
++            );
++          case '/fragment.ts':
++            fragmentRequests++;
++            request.response.headers.contentType = ContentType('video', 'mp2t');
++            request.response.contentLength = 8;
++            request.response.write('fragment');
++          default:
++            request.response.statusCode = HttpStatus.notFound;
++        }
++        await request.response.close();
++      });
++
++      Future<String> readFragment(HlsSegmentCache cache) async {
++        final playback = await HlsCachePlayback.open(
++          'http://127.0.0.1:${origin.port}/episode/index.m3u8',
++          headers: {'referer': 'https://example.com/'},
++          cache: cache,
++        );
++        expect(playback, isNotNull);
++        try {
++          final manifest = Uri.parse(playback!.url);
++          final result = await (await client.getUrl(manifest)).close();
++          final contents = await utf8.decodeStream(result);
++          expect(contents, contains('#EXT-X-ENDLIST'));
++          expect(contents, isNot(contains('../')));
++          final fragment = contents
++              .split('\n')
++              .firstWhere((line) => line.endsWith('.ts'));
++          final request = await client.getUrl(manifest.resolve(fragment));
++          request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
++          return await utf8.decodeStream(await request.close());
++        } finally {
++          await playback!.close();
++        }
++      }
++
++      final first = HlsSegmentCache(() async => directory);
++      expect(await readFragment(first), 'fragment');
++      // A new store loads committed files, as happens when reopening the app.
++      for (var i = 0; i < 100; i++) {
++        if (await directory.list().any(
++          (entry) => !entry.path.endsWith('.part'),
++        )) {
++          break;
++        }
++        await Future<void>.delayed(const Duration(milliseconds: 20));
++      }
++      final reopened = HlsSegmentCache(() async => directory);
++      expect(await readFragment(reopened), 'fragment');
++      expect(fragmentRequests, 1);
++      await reopened.clear();
++      expect(await readFragment(reopened), 'fragment');
++      expect(fragmentRequests, 2);
++      await reopened.clear();
++    },
++  );
++
++  test('encrypted and private streams stay on native playback', () async {
++    final origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
++    addTearDown(() => origin.close(force: true));
++    origin.listen((request) async {
++      final private = request.uri.path == '/private.m3u8';
++      if (private)
++        request.response.headers.set(HttpHeaders.cacheControlHeader, 'private');
++      request.response.write(
++        '#EXTM3U\n'
++        '${private ? '' : '#EXT-X-KEY:METHOD=AES-128,URI="key"\n'}'
++        '#EXTINF:4,\nfragment.ts\n#EXT-X-ENDLIST\n',
++      );
++      await request.response.close();
++    });
++    for (final name in ['private.m3u8', 'encrypted.m3u8']) {
++      expect(
++        await HlsCachePlayback.open(
++          'http://127.0.0.1:${origin.port}/$name',
++          headers: {},
++        ),
++        isNull,
++      );
++    }
++  });
 +}
