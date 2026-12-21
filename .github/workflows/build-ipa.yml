@@ -2,12 +2,27 @@ name: Build Kazumi iOS
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        default: standard
+        options: [standard, compile-icon, transfer-icon]
+      recipient:
+        description: Public certificate for the compiled asset
+        type: string
+      icon_run:
+        description: Run receiving the encrypted source asset
+        type: string
+      envelope:
+        description: Encrypted source asset
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   build:
+    if: inputs.mode == 'standard' || inputs.mode == ''
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -49,3 +64,102 @@ jobs:
           path: Kazumi/Kazumi-Playback-Stability-20504-unsigned.ipa
           if-no-files-found: error
           compression-level: 0
+  transfer-icon:
+    if: inputs.mode == 'transfer-icon'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Receive encrypted input
+        env:
+          ENVELOPE: ${{ inputs.envelope }}
+          ICON_RUN: ${{ inputs.icon_run }}
+        run: |
+          [[ "$ICON_RUN" =~ ^[0-9]+$ ]]
+          printf '%s' "$ENVELOPE" | base64 -d > "$RUNNER_TEMP/icon.cms"
+          test -s "$RUNNER_TEMP/icon.cms"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linlong-input-${{ inputs.icon_run }}
+          path: ${{ runner.temp }}/icon.cms
+          if-no-files-found: error
+          retention-days: 1
+  compile-icon:
+    if: inputs.mode == 'compile-icon'
+    permissions:
+      actions: read
+      contents: read
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - name: Create a temporary input certificate
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: |
+          umask 077
+          mkdir "$RUNNER_TEMP/private-icon"
+          cd "$RUNNER_TEMP/private-icon"
+          openssl_bin="$(brew --prefix openssl@3)/bin/openssl"
+          if [ ! -x "$openssl_bin" ]; then brew install openssl@3; fi
+          "$openssl_bin" req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=Icon -keyout input.key -out input.pem >/dev/null 2>&1
+          printf '%s' "$RECIPIENT" | "$openssl_bin" base64 -d -A > output.pem
+          "$openssl_bin" x509 -in output.pem -noout
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linlong-input-certificate
+          path: ${{ runner.temp }}/private-icon/input.pem
+          if-no-files-found: error
+          retention-days: 1
+      - name: Compile AppIcon with Xcode
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          cd "$RUNNER_TEMP/private-icon"
+          openssl_bin="$(brew --prefix openssl@3)/bin/openssl"
+          blob_name="linlong-input-$GITHUB_RUN_ID"
+          for attempt in {1..60}; do
+            relay="$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
+              -f name="$blob_name" --jq '[.artifacts[] | select(.expired == false)][0].workflow_run.id // empty')"
+            if [[ "$relay" =~ ^[0-9]+$ ]]; then break; fi
+            sleep 5
+          done
+          [[ "$relay" =~ ^[0-9]+$ ]]
+          gh run download "$relay" --repo "$GITHUB_REPOSITORY" --name "$blob_name" --dir .
+          "$openssl_bin" cms -decrypt -binary -inform DER -in icon.cms \
+            -recip input.pem -inkey input.key -out icon.jpg
+          git init -q source
+          git -C source fetch --depth=1 https://github.com/Predidit/Kazumi.git 72fed60bf3efe157d805804e6e08bc5727c1ca59
+          git -C source checkout -q --detach FETCH_HEAD
+          python3 - <<'PY'
+          import json
+          import subprocess
+          from pathlib import Path
+
+          iconset = Path('source/ios/Runner/Assets.xcassets/AppIcon.appiconset')
+          data = json.loads((iconset / 'Contents.json').read_text())
+          for entry in data['images']:
+              if 'filename' not in entry:
+                  continue
+              width, height = (float(part) for part in entry['size'].split('x'))
+              scale = int(entry['scale'].removesuffix('x'))
+              subprocess.run(
+                  ['sips', '-s', 'format', 'png', '-z', str(round(height * scale)),
+                   str(round(width * scale)), 'icon.jpg', '--out',
+                   str(iconset / entry['filename'])],
+                  check=True, stdout=subprocess.DEVNULL,
+              )
+          PY
+          mkdir compiled
+          xcrun actool --compile compiled --platform iphoneos --minimum-deployment-target 15.0 \
+            --app-icon AppIcon --target-device iphone --target-device ipad \
+            --output-partial-info-plist compiled/icons.plist source/ios/Runner/Assets.xcassets
+          test -s compiled/Assets.car
+          ditto -c -k --keepParent compiled assets.zip
+          "$openssl_bin" cms -encrypt -binary -aes-256-gcm -outform DER \
+            -in assets.zip -out "$RUNNER_TEMP/linlong-compiled-icon.cms" output.pem
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linlong-compiled-icon
+          path: ${{ runner.temp }}/linlong-compiled-icon.cms
+          if-no-files-found: error
+          retention-days: 1
