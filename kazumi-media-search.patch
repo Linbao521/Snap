@@ -1914,7 +1914,7 @@ index 61693d8..27b9502 100644
                            SliverToBoxAdapter(child: _header()),
                            SliverToBoxAdapter(child: _discovery()),
 diff --git a/lib/pages/settings/player_settings.dart b/lib/pages/settings/player_settings.dart
-index 322325e..73eb4b0 100644
+index 322325e..ab101ec 100644
 --- a/lib/pages/settings/player_settings.dart
 +++ b/lib/pages/settings/player_settings.dart
 @@ -10,6 +10,8 @@ import 'package:kazumi/pages/settings/low_memory_mode_settings.dart';
@@ -2040,7 +2040,7 @@ index 322325e..73eb4b0 100644
 +              SettingsTile(
 +                title: const Text('清空 HLS 片段缓存'),
 +                description: const Text(
-+                  '缓存上限 ${HlsSegmentCache.maxSizeInMiB} MB',
++                  '缓存上限 ${HlsSegmentCache.maxSizeInGiB} GB',
 +                ),
 +                leading: Icons.delete_outline_rounded,
 +                onPressed: (_) => _clearHlsCache(),
@@ -2683,7 +2683,7 @@ index 0000000..205b80e
 +}
 diff --git a/lib/services/player/hls_segment_cache.dart b/lib/services/player/hls_segment_cache.dart
 new file mode 100644
-index 0000000..91bfa1c
+index 0000000..b225993
 --- /dev/null
 +++ b/lib/services/player/hls_segment_cache.dart
 @@ -0,0 +1,477 @@
@@ -2707,8 +2707,8 @@ index 0000000..91bfa1c
 +    return Directory(path.join(directory.path, 'hls-vod-fragments-v1'));
 +  });
 +
-+  static const maxSizeInMiB = 512;
-+  static const maxBytes = maxSizeInMiB * 1024 * 1024;
++  static const maxSizeInGiB = 1;
++  static const maxBytes = maxSizeInGiB * 1024 * 1024 * 1024;
 +  static const maxFragmentBytes = 8 * 1024 * 1024;
 +  static const lifetime = Duration(hours: 24);
 +
